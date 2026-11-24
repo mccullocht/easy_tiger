@@ -500,4 +500,156 @@ mod test {
         .unwrap();
         assert_eq!(read_neighbors(&gpu_self), read_neighbors(&cpu_self));
     }
+
+    #[cfg(feature = "wgpu")]
+    fn make_f16_dataset(seed: u64, count: usize, dims: usize, scale: f32) -> Vec<Vec<f16>> {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        (0..count)
+            .map(|_| {
+                let raw: Vec<f32> = (0..dims)
+                    .map(|_| rng.random_range(-1.0f32..=1.0f32))
+                    .collect();
+                let norm = raw.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                raw.into_iter()
+                    .map(|x| f16::from_f32((x / norm) * scale))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn gpu_f16_matches_cpu_across_kernels_and_dims() {
+        let Some(adapter) = gpu::try_adapter() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut kernels = vec![gpu::f16::Kernel::Simt];
+        if gpu::has_f16_coop_matrix(&adapter) {
+            let info = adapter.get_info();
+            let lanes = info.subgroup_min_size.max(32).min(info.subgroup_max_size);
+            kernels.push(gpu::f16::Kernel::CoopMatrix { lanes });
+        }
+
+        // Cover unaligned dims, non-power-of-two dims, and 1024-dim aligned vectors.
+        for dims in [17usize, 300, 1024] {
+            let q_path = dir.path().join(format!("q_{dims}.f16vecs"));
+            let d_path = dir.path().join(format!("d_{dims}.f16vecs"));
+            let queries = make_f16_dataset(300 + dims as u64, 73, dims, 1.0);
+            let docs = make_f16_dataset(400 + dims as u64, 211, dims, 1.0);
+            write_f16_file(&q_path, &queries);
+            write_f16_file(&d_path, &docs);
+
+            for sim in VectorSimilarity::all() {
+                let cpu_out = dir.path().join(format!("cpu_f16_{dims}_{sim}.ivecs"));
+                compute_neighbors(make_args(
+                    q_path.clone(),
+                    d_path.clone(),
+                    cpu_out.clone(),
+                    sim,
+                    32,
+                    None,
+                    true,
+                ))
+                .unwrap();
+                let expected = read_neighbors(&cpu_out);
+
+                for &kernel in &kernels {
+                    let gpu_out = dir
+                        .path()
+                        .join(format!("gpu_f16_{dims}_{sim}_{kernel:?}.ivecs"));
+                    let args = make_args(
+                        q_path.clone(),
+                        d_path.clone(),
+                        gpu_out.clone(),
+                        sim,
+                        32,
+                        Some(VectorFormat::F16),
+                        false,
+                    );
+                    gpu::f16::run_with_kernel(adapter.clone(), &args, kernel).unwrap();
+                    let actual = read_neighbors(&gpu_out);
+                    assert_eq!(
+                        actual, expected,
+                        "GPU f16 mismatch for dims={dims} sim={sim} kernel={kernel:?}"
+                    );
+                }
+            }
+        }
+
+        // Stress catastrophic cancellation in Euclidean `||q||^2 + ||d||^2 - 2(q.d)`:
+        // large-norm vectors (~100) with near-duplicate doc pairs (distance ~ 1e-3 vs norm^2 ~ 1e4).
+        let dims = 256;
+        let q_path = dir.path().join("q_cancel.f16vecs");
+        let d_path = dir.path().join("d_cancel.f16vecs");
+        let queries = make_f16_dataset(777, 64, dims, 100.0);
+        let mut docs = make_f16_dataset(888, 128, dims, 100.0);
+        for (qi, q) in queries.iter().enumerate() {
+            // Insert an identical copy and a slightly perturbed copy for every query.
+            docs.push(q.clone());
+            let mut near = q.clone();
+            near[qi % dims] = f16::from_f32(near[qi % dims].to_f32() + 0.0625);
+            docs.push(near);
+        }
+        write_f16_file(&q_path, &queries);
+        write_f16_file(&d_path, &docs);
+
+        let cpu_cancel = dir.path().join("cpu_cancel.ivecs");
+        compute_neighbors(make_args(
+            q_path.clone(),
+            d_path.clone(),
+            cpu_cancel.clone(),
+            VectorSimilarity::Euclidean,
+            16,
+            None,
+            true,
+        ))
+        .unwrap();
+        let expected_cancel = read_neighbors(&cpu_cancel);
+        for &kernel in &kernels {
+            let gpu_cancel = dir.path().join(format!("gpu_cancel_{kernel:?}.ivecs"));
+            let args = make_args(
+                q_path.clone(),
+                d_path.clone(),
+                gpu_cancel.clone(),
+                VectorSimilarity::Euclidean,
+                16,
+                Some(VectorFormat::F16),
+                false,
+            );
+            gpu::f16::run_with_kernel(adapter.clone(), &args, kernel).unwrap();
+            assert_eq!(
+                read_neighbors(&gpu_cancel),
+                expected_cancel,
+                "GPU f16 Euclidean cancellation mismatch for kernel={kernel:?}"
+            );
+        }
+
+        // Verify self-filtering on GPU for f16.
+        let self_path = dir.path().join("self_gpu.f16vecs");
+        write_f16_file(&self_path, &make_f16_dataset(999, 80, 128, 1.0));
+        let cpu_self = dir.path().join("self_f16_cpu.ivecs");
+        let gpu_self = dir.path().join("self_f16_gpu.ivecs");
+        compute_neighbors(make_args(
+            self_path.clone(),
+            self_path.clone(),
+            cpu_self.clone(),
+            VectorSimilarity::Euclidean,
+            20,
+            None,
+            true,
+        ))
+        .unwrap();
+        compute_neighbors(make_args(
+            self_path.clone(),
+            self_path,
+            gpu_self.clone(),
+            VectorSimilarity::Euclidean,
+            20,
+            None,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(read_neighbors(&gpu_self), read_neighbors(&cpu_self));
+    }
 }

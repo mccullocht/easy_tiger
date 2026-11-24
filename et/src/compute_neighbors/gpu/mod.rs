@@ -1,4 +1,4 @@
-mod f16;
+pub(super) mod f16;
 pub(super) mod i8;
 
 use std::{

@@ -30,6 +30,9 @@ wt_mdb = { path = "../wt_mdb" }
 wt_sys = { path = "../wt_sys" }
 tdigests.workspace = true
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [features]
 serial_search = []
 wgpu = ["dep:wgpu", "dep:pollster"]

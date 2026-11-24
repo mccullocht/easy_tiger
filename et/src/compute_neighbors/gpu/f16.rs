@@ -1,10 +1,7 @@
 use std::{
     io,
     ops::Range,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
+    sync::{atomic::Ordering, mpsc},
     time::{Duration, Instant},
 };
 
@@ -19,7 +16,12 @@ use vectors::{VectorSimilarity, f16};
 
 use crate::{neighbor_util::TopNeighbors, ui::progress_bar};
 
-use super::{ComputeNeighborsArgs, write_neighbors};
+use super::{
+    BatchRange, BatchTimings, CANDIDATE_HEADER_BYTES, COOP_FEATURES, GpuParams, InFlight,
+    MAX_CANDIDATE_BYTES, MAX_DISPATCH_OPS, MIN_CANDIDATE_CAPACITY, TARGET_BATCH_PAIRS, bgl_entry,
+    has_f16_coop_matrix,
+};
+use crate::compute_neighbors::{ComputeNeighborsArgs, write_neighbors};
 
 /// The distance kernel to run, chosen from the adapter's capabilities by [`Kernel::select`].
 ///
@@ -42,16 +44,7 @@ impl Kernel {
     /// Use the cooperative matrix kernel if the adapter supports 16x16x16 f16 x f16 -> f32
     /// cooperative matrices and the similarity is dot product; otherwise the SIMT kernel.
     fn select(adapter: &wgpu::Adapter, similarity: VectorSimilarity) -> Self {
-        let features = adapter.features();
-        let has_f16_coop = features.contains(COOP_FEATURES)
-            && adapter.cooperative_matrix_properties().iter().any(|p| {
-                p.m_size == 16
-                    && p.n_size == 16
-                    && p.k_size == 16
-                    && p.ab_type == wgpu::CooperativeScalarType::F16
-                    && p.cr_type == wgpu::CooperativeScalarType::F32
-            });
-        if has_f16_coop && similarity == VectorSimilarity::Dot {
+        if has_f16_coop_matrix(adapter) && similarity == VectorSimilarity::Dot {
             Self::CoopMatrix {
                 lanes: adapter.get_info().subgroup_max_size,
             }
@@ -109,35 +102,12 @@ impl Kernel {
     }
 }
 
-/// Features needed by [`Kernel::CoopMatrix`].
-const COOP_FEATURES: wgpu::Features =
-    wgpu::Features::SHADER_F16.union(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX);
-
 /// Queries and docs covered by one [`Kernel::CoopMatrix`] workgroup.
 const COOP_TILE_Q: usize = 32;
 const COOP_TILE_D: usize = 64;
 
 /// WGSL cooperative matrix shader for exact dot product distances with on-GPU candidate
 /// filtering; see [`SIMT_SHADER`] for the filtering protocol.
-///
-/// Each workgroup is one subgroup (`LANES` invocations) and computes a 32 query x 64 doc block
-/// of dot products as 2 x 4 16x16 f32 accumulator matrices, stepping through the dims 16 at a
-/// time: per step it loads 2 query (A) and 4 doc (B) 16x16 f16 matrices straight from global
-/// memory and issues 8 multiply-adds. Vectors are stored in the tiled layout described on
-/// [`write_vectors_tiled`], so each matrix load reads 512 contiguous bytes (4 cache lines)
-/// instead of 32 bytes from each of 16 rows; this is worth ~30% over row-major loads. Staging
-/// tiles through workgroup memory was measured to be slower on RDNA 3.5: matrix loads from
-/// workgroup memory are no cheaper, and the barriers cost occupancy.
-///
-/// Workgroups are visited in groups of `GROUP` query blocks (all doc blocks for one group of
-/// query blocks before the next) so that concurrently running workgroups share both their
-/// query and doc rows in cache.
-///
-/// If the driver runs the workgroup as several smaller subgroups, each subgroup redundantly
-/// computes the whole block; results are unaffected.
-///
-/// Rows past the end of the batch are still loaded (buffers are allocated to whole workgroup
-/// tiles) but their results are never emitted.
 const COOP_SHADER: &str = r#"
 enable f16;
 enable wgpu_cooperative_matrix;
@@ -281,27 +251,6 @@ fn main(
 "#;
 
 /// WGSL compute shader for exact pairwise distance computation with on-GPU candidate filtering.
-///
-/// Vectors are uploaded as f16 with each row zero-padded to a multiple of `DIM_TILE` dims (zero
-/// padding changes neither dot product nor L2 distance) and read as `u32` f16 pairs, so the
-/// shader needs no `f16` support. All arithmetic is carried out in f32.
-///
-/// Each 16x16 workgroup computes a 64 query x 64 doc block of distances; each thread owns a 4x4
-/// sub-block held in registers. Per stage of `DIM_TILE` dims the workgroup stages the block's
-/// query and doc rows into workgroup memory, converted to f32 once and transposed so that a
-/// thread reads its 4 query values and 4 doc values for one dim as two `vec4` loads that then
-/// feed 16 FMAs. The next stage's global loads are issued before the current stage's math so
-/// their latency is hidden.
-///
-/// Rather than writing the full distance matrix, a pair is only emitted when its distance is no
-/// greater than `thresholds[q]`, the current k-th smallest distance known for that query (an
-/// upper bound on the final k-th distance, so no true neighbor is ever dropped). Emitted pairs
-/// are appended to `candidates` through an atomic counter; the counter keeps counting past the
-/// buffer's capacity so the host can detect overflow and recompute that range.
-///
-/// Similarity:
-///   Euclidean: squared L2.
-///   Dot: (1 - dot) / 2; assumes pre-normalized vectors.
 const SIMT_SHADER: &str = r#"
 struct Params {
     query_count: u32,
@@ -464,153 +413,19 @@ const EUCLID_ACCUM: &str = r#"            let e0 = vec4<f32>(a.x) - b;
             acc3 = fma(e3, e3, acc3);"#;
 const EUCLID_DISTANCE: &str = "acc";
 
-/// Dims staged per stage in the SIMT shader, and the cooperative matrix K dimension. Rows are
-/// zero-padded to a multiple of this. With the SIMT shader's 64 + 64 staged rows (padded to 17
-/// vec4s per dim) this is 2 * 16 * 17 * 16 B = ~8.5 KiB of workgroup memory, small enough that
-/// several workgroups stay resident per core on hardware with 32 KiB of threadgroup memory.
+/// Dims staged per stage in the SIMT shader, and the cooperative matrix K dimension.
 const DIM_TILE: usize = 16;
 
-/// Vector buffers are allocated in multiples of this many rows, which covers any kernel's
-/// workgroup tile, so that the cooperative matrix kernel's loads past the last row of a batch
-/// stay in bounds.
+/// Vector buffers are allocated in multiples of this many rows.
 const ROW_ALLOC_MULTIPLE: usize = 64;
 
-/// Target (query, doc) pairs per batch. Each batch is one submission and one readback, and
-/// thresholds are refreshed between batches; this keeps batches large enough to amortize the
-/// per-submission cost without making threshold refreshes too infrequent.
-const TARGET_BATCH_PAIRS: usize = 1 << 29;
-
-/// Upper bound on scalar multiply-add operations (~query * doc * dims) issued by a single
-/// dispatch. Unbounded dispatches can run long enough to trip a driver watchdog (e.g. Windows
-/// TDR, ~2s), which kills the device. At even 1 TFLOPS a dispatch of this size finishes in
-/// ~35ms, well within the watchdog, while being large enough (16M pairs at 1024 dims) that each
-/// dispatch keeps the whole GPU busy; dispatches within a pass are separated by barriers since
-/// they all append to the candidate buffer, so small dispatches would leave the GPU draining.
-const MAX_DISPATCH_OPS: usize = 1 << 34;
-
-/// Lower bound on candidate buffer capacity.
-const MIN_CANDIDATE_CAPACITY: usize = 1 << 20;
-/// Upper bound on the candidate buffer size in bytes (there are three buffers this size).
-const MAX_CANDIDATE_BYTES: usize = 256 << 20;
-
-/// Uniform buffer layout for the distance shader.
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct GpuParams {
-    query_count: u32,
-    doc_count: u32,
-    q_offset: u32,
-    d_offset: u32,
-}
-
-/// A candidate pair emitted by the shader. `query` and `doc` are relative to the batch start.
+/// A candidate pair emitted by the f16 shader. `query` and `doc` are relative to the batch start.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct Candidate {
     query: u32,
     doc: u32,
     distance: f32,
-}
-
-/// Size of the candidate count header that precedes the candidates in the candidate buffer.
-const CANDIDATE_HEADER_BYTES: usize = std::mem::size_of::<u32>();
-
-/// Per-phase wall-clock totals across all batches, in microseconds. Phase attribution per batch
-/// cycle:
-///   - `upload`:   main thread copying vector bytes and thresholds into queue staging
-///   - `submit`:   main thread recording/submitting the sub-dispatches and result copy
-///   - `wait`:     main thread blocked waiting for the batch's result copy
-///   - `accumulate`: rayon feeding candidates into the top-k accumulators
-///
-/// Batches are pipelined two-deep, so `accumulate` overlaps GPU work on the next batch; `wait`
-/// is the time the GPU is the bottleneck. `overflows` counts batches whose candidates did not
-/// fit and were recomputed in halves; a few are expected at the start of each query batch,
-/// before thresholds are established.
-#[derive(Default)]
-struct BatchTimings {
-    upload_us: AtomicU64,
-    submit_us: AtomicU64,
-    wait_us: AtomicU64,
-    accumulate_us: AtomicU64,
-    batches: AtomicU64,
-    sub_dispatches: AtomicU64,
-    candidates: AtomicU64,
-    overflows: AtomicU64,
-}
-
-impl BatchTimings {
-    fn report(&self, label: &str) {
-        let batches = self.batches.load(Ordering::Relaxed);
-        if batches == 0 {
-            return;
-        }
-        let us = |v: &AtomicU64| v.load(Ordering::Relaxed) / batches;
-        tracing::info!(
-            "{}: {} batches ({} overflowed), {} sub-dispatches; per batch: upload {} ms, submit {} ms, wait {} ms, accumulate {} ms, candidates {}",
-            label,
-            batches,
-            self.overflows.load(Ordering::Relaxed),
-            self.sub_dispatches.load(Ordering::Relaxed),
-            us(&self.upload_us) as f64 / 1e3,
-            us(&self.submit_us) as f64 / 1e3,
-            us(&self.wait_us) as f64 / 1e3,
-            us(&self.accumulate_us) as f64 / 1e3,
-            self.candidates.load(Ordering::Relaxed) / batches,
-        );
-    }
-}
-
-/// A (query, doc) range scheduled for computation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct BatchRange {
-    q_start: usize,
-    q_end: usize,
-    d_start: usize,
-    d_end: usize,
-}
-
-impl BatchRange {
-    fn queries(&self) -> Range<usize> {
-        self.q_start..self.q_end
-    }
-
-    fn docs(&self) -> Range<usize> {
-        self.d_start..self.d_end
-    }
-
-    fn pairs(&self) -> u64 {
-        (self.queries().len() * self.docs().len()) as u64
-    }
-
-    /// Split the doc range in half, or `None` if it covers a single doc.
-    fn split(&self) -> Option<(Self, Self)> {
-        let len = self.docs().len();
-        if len < 2 {
-            return None;
-        }
-        let mid = self.d_start + len / 2;
-        Some((
-            Self {
-                d_end: mid,
-                ..*self
-            },
-            Self {
-                d_start: mid,
-                ..*self
-            },
-        ))
-    }
-}
-
-/// A batch whose compute and result copy have been submitted to the GPU and which is awaiting
-/// CPU-side consumption. Batches are pipelined two-deep; `slot` selects which of the two staging
-/// buffers holds this batch's result copy.
-struct InFlight {
-    slot: usize,
-    /// Submission containing the copy into the staging buffer. Waiting on it also completes
-    /// every earlier submission, but not the next batch's compute, which was submitted after.
-    copy_submission: wgpu::SubmissionIndex,
-    batch: BatchRange,
 }
 
 /// GPU resources and per-batch scheduling.
@@ -632,30 +447,17 @@ struct BatchRunner<'a> {
     pb: &'a indicatif::ProgressBar,
     padded_dims: usize,
     candidate_capacity: usize,
-    /// Sub-dispatch tile along the query/doc axes; computed once from `MAX_DISPATCH_OPS`.
     dispatch_q: usize,
     dispatch_d: usize,
-    /// Stride between per-sub-dispatch param blocks: `GpuParams` padded up to
-    /// `min_uniform_buffer_offset_alignment` for dynamic-offset binding.
     params_stride: usize,
-    /// Query range most recently uploaded to `query_buffer`, in queue order.
     resident_queries: Option<Range<usize>>,
-    /// Scratch for padding rows when dims is not a multiple of `DIM_TILE`.
     upload_scratch: Vec<f16>,
-    /// Scratch for the batch's per-sub-dispatch params, staged into `params_buffer` in one write.
     params_scratch: Vec<u8>,
     thresholds_scratch: Vec<f32>,
     timings: &'a BatchTimings,
 }
 
 impl BatchRunner<'_> {
-    /// Upload the batch's vectors and its queries' current thresholds, submit its
-    /// (watchdog-bounded) compute dispatches and the copy of the candidates into staging buffer
-    /// `slot`, and return the in-flight state. Only submits; never waits, so the GPU keeps
-    /// working while the caller consumes the previous batch.
-    ///
-    /// All uploads are queue-ordered behind earlier submissions, so overwriting the shared
-    /// input buffers here never affects work that was already submitted.
     fn submit(&mut self, batch: BatchRange, slot: usize) -> InFlight {
         let current_q = batch.queries().len();
         let current_d = batch.docs().len();
@@ -666,7 +468,6 @@ impl BatchRunner<'_> {
             self.resident_queries = Some(batch.queries());
         }
         self.write_vectors(self.doc_buffer, self.doc_vectors, batch.docs());
-        // f64::MAX (no threshold yet) becomes +inf, which admits every pair.
         self.thresholds_scratch.clear();
         self.thresholds_scratch.extend(
             self.results[batch.queries()]
@@ -682,12 +483,6 @@ impl BatchRunner<'_> {
             .upload_us
             .fetch_add(upload_start.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-        // Split the batch into smaller dispatches so no single dispatch runs long enough to trip
-        // a driver watchdog (see MAX_DISPATCH_OPS). The sub-dispatches cover disjoint (q, d)
-        // sub-ranges of the batch via q_offset/d_offset and are all recorded into a single
-        // compute pass; per-sub-dispatch params are staged in one write and selected with
-        // dynamic uniform offsets. The whole batch (counter reset, compute, result copy) is one
-        // command buffer: one wgpu submit costs on the order of a millisecond.
         let submit_start = Instant::now();
 
         let sub_q = current_q.div_ceil(self.dispatch_q);
@@ -715,7 +510,6 @@ impl BatchRunner<'_> {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("compute_encoder"),
             });
-        // Reset the candidate count; the candidates themselves need no clearing.
         encoder.clear_buffer(
             self.candidates_buffer,
             0,
@@ -748,7 +542,6 @@ impl BatchRunner<'_> {
             }
         }
 
-        // Commands in an encoder execute in order, so this runs after the pass above.
         encoder.copy_buffer_to_buffer(
             self.candidates_buffer,
             0,
@@ -772,7 +565,6 @@ impl BatchRunner<'_> {
         }
     }
 
-    /// Upload the vectors at `rows` of `store` into `buffer` in the kernel's layout.
     fn write_vectors(
         &mut self,
         buffer: &wgpu::Buffer,
@@ -799,9 +591,6 @@ impl BatchRunner<'_> {
         }
     }
 
-    /// Wait for `inflight` and feed its candidates into the top-k accumulators. Returns false
-    /// without adding anything if the candidates overflowed the buffer, in which case the
-    /// batch's range must be recomputed.
     fn consume(&self, inflight: &InFlight) -> io::Result<bool> {
         let staging = &self.staging_buffers[inflight.slot];
         let (tx, rx) = mpsc::channel();
@@ -816,10 +605,10 @@ impl BatchRunner<'_> {
                 submission_index: Some(inflight.copy_submission.clone()),
                 timeout: None,
             })
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
         rx.recv()
             .unwrap()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
         self.timings
             .wait_us
             .fetch_add(wait_start.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -830,7 +619,7 @@ impl BatchRunner<'_> {
             let mapped = staging
                 .slice(..)
                 .get_mapped_range()
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                .map_err(|e| io::Error::other(e.to_string()))?;
             let count =
                 u32::from_le_bytes(mapped[..CANDIDATE_HEADER_BYTES].try_into().unwrap()) as usize;
             self.timings
@@ -866,14 +655,6 @@ impl BatchRunner<'_> {
         Ok(fits)
     }
 
-    /// Consume `inflight`; if its candidates overflowed, recompute its range in halves.
-    ///
-    /// Candidates from an overflowed attempt are discarded entirely, so recomputing never adds
-    /// a pair twice. Each half is run synchronously against thresholds refreshed by everything
-    /// consumed so far, and split further if it still overflows. This terminates because a
-    /// single-doc range emits at most `q_batch <= candidate_capacity` candidates. Any batch
-    /// submitted after `inflight` is unaffected: recovery work is queued behind it and uses the
-    /// staging slot `inflight` just released.
     fn finish(&mut self, inflight: InFlight) -> io::Result<()> {
         if self.consume(&inflight)? {
             return Ok(());
@@ -893,18 +674,6 @@ impl BatchRunner<'_> {
         }
         Ok(())
     }
-}
-
-/// Try to obtain a high-performance GPU adapter. Returns `None` if no suitable adapter is found.
-pub fn try_adapter() -> Option<wgpu::Adapter> {
-    let instance = wgpu::Instance::default();
-    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        apply_limit_buckets: false,
-    }))
-    .ok()
 }
 
 pub fn run(adapter: wgpu::Adapter, args: &ComputeNeighborsArgs) -> io::Result<()> {
@@ -935,7 +704,7 @@ pub fn run(adapter: wgpu::Adapter, args: &ComputeNeighborsArgs) -> io::Result<()
     let kernel = Kernel::select(&adapter, args.similarity);
     let dims = query_vectors.elem_stride();
     let padded_dims = dims.next_multiple_of(kernel.dim_multiple());
-    let k = super::top_k(args);
+    let k = crate::compute_neighbors::top_k(args);
     tracing::info!(
         "using GPU: {} ({:?}), kernel {:?}",
         info.name,
@@ -943,8 +712,6 @@ pub fn run(adapter: wgpu::Adapter, args: &ComputeNeighborsArgs) -> io::Result<()
         kernel
     );
 
-    // Request the maximum buffer limits the adapter supports so we can use the largest
-    // possible batches on this hardware.
     let adapter_limits = adapter.limits();
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("compute_neighbors"),
@@ -965,11 +732,8 @@ pub fn run(adapter: wgpu::Adapter, args: &ComputeNeighborsArgs) -> io::Result<()
         },
         trace: wgpu::Trace::Off,
     }))
-    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    .map_err(|e| io::Error::other(e.to_string()))?;
 
-    // Batch sizing. Every query in a batch is compared against all docs before the next query
-    // batch starts, so make query batches as large as the query buffer allows: one pass over
-    // the docs per query batch. Doc batches then target TARGET_BATCH_PAIRS pairs.
     let device_limits = device.limits();
     let max_buf_bytes = (device_limits.max_buffer_size as usize)
         .min(device_limits.max_storage_buffer_binding_size as usize);
@@ -982,10 +746,6 @@ pub fn run(adapter: wgpu::Adapter, args: &ComputeNeighborsArgs) -> io::Result<()
         .min(doc_limit)
         .max(1);
 
-    // Candidate capacity. Once thresholds are established a batch emits well under k
-    // candidates per query, so 4x that absorbs the early batches; anything larger overflows and
-    // is recomputed in halves. Capacity must be at least q_batch so that a single doc's
-    // candidates always fit, which guarantees recomputation terminates.
     let candidate_capacity = (4 * q_batch * k)
         .max(MIN_CANDIDATE_CAPACITY)
         .min(
@@ -1001,7 +761,6 @@ pub fn run(adapter: wgpu::Adapter, args: &ComputeNeighborsArgs) -> io::Result<()
         max_buf_bytes / (1024 * 1024),
     );
 
-    // --- Shader and pipeline ---
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("distance_shader"),
         source: wgpu::ShaderSource::Wgsl(kernel.shader_source(padded_dims, args.similarity).into()),
@@ -1010,8 +769,6 @@ pub fn run(adapter: wgpu::Adapter, args: &ComputeNeighborsArgs) -> io::Result<()
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("distance_bgl"),
         entries: &[
-            // Params are bound with a dynamic offset: one buffer holds the per-sub-dispatch
-            // blocks for the whole batch (see BatchRunner::submit).
             bgl_entry(0, wgpu::BufferBindingType::Uniform, true),
             bgl_entry(
                 1,
@@ -1051,10 +808,6 @@ pub fn run(adapter: wgpu::Adapter, args: &ComputeNeighborsArgs) -> io::Result<()
         cache: None,
     });
 
-    // --- Buffers ---
-
-    // Query and doc buffers are refilled per batch. Rows are padded to a multiple of DIM_TILE
-    // f16s, so every upload is a multiple of wgpu::COPY_BUFFER_ALIGNMENT.
     let query_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("query_buffer"),
         size: (q_batch.next_multiple_of(ROW_ALLOC_MULTIPLE) * row_bytes) as u64,
@@ -1074,10 +827,6 @@ pub fn run(adapter: wgpu::Adapter, args: &ComputeNeighborsArgs) -> io::Result<()
         mapped_at_creation: false,
     });
 
-    // Sub-dispatch geometry (bounded by MAX_DISPATCH_OPS), aligned to workgroup tiles so only
-    // the batch's last sub-dispatch on each axis has partial tiles. The params layout for one
-    // batch has one aligned block per sub-dispatch, selected in-shader via dynamic uniform
-    // offsets.
     let dispatch_pairs = (MAX_DISPATCH_OPS / padded_dims).max(1);
     let dispatch_side = ((dispatch_pairs as f64).sqrt() as usize / ROW_ALLOC_MULTIPLE
         * ROW_ALLOC_MULTIPLE)
@@ -1094,11 +843,6 @@ pub fn run(adapter: wgpu::Adapter, args: &ComputeNeighborsArgs) -> io::Result<()
         mapped_at_creation: false,
     });
 
-    // Candidates are appended on GPU then copied to staging buffers for CPU readback. Two
-    // staging buffers let readback of batch N overlap with compute of batch N+1: a MAP_READ
-    // buffer stays CPU-mapped for the whole consumption phase, so it cannot also receive the
-    // next batch's copy. The single shared candidates_buffer is safe because the copy for batch
-    // N executes (by queue ordering) before batch N+1 resets and overwrites it.
     let candidates_size =
         (CANDIDATE_HEADER_BYTES + candidate_capacity * std::mem::size_of::<Candidate>()) as u64;
     let candidates_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1151,10 +895,8 @@ pub fn run(adapter: wgpu::Adapter, args: &ComputeNeighborsArgs) -> io::Result<()
         ],
     });
 
-    // --- CPU-side top-k accumulators, one per query ---
     let results: Vec<TopNeighbors> = (0..query_limit).map(|_| TopNeighbors::new(k)).collect();
 
-    // Progress is measured in (query, doc) pairs.
     let pb = progress_bar(query_limit * doc_limit, "computing distances");
     pb.enable_steady_tick(Duration::from_millis(1000));
 
@@ -1187,11 +929,6 @@ pub fn run(adapter: wgpu::Adapter, args: &ComputeNeighborsArgs) -> io::Result<()
         timings: &timings,
     };
 
-    // --- Nested loop: outer over query batches, inner over doc batches ---
-    //
-    // Batches are pipelined two-deep: each batch is submitted *before* waiting on the previous
-    // batch's results, so the GPU keeps working while the CPU reads back candidates and updates
-    // the top-k accumulators. The cost is that each batch's thresholds lag by one batch.
     let mut batches = (0..query_limit).step_by(q_batch).flat_map(move |q_start| {
         let q_end = (q_start + q_batch).min(query_limit);
         (0..doc_limit).step_by(d_batch).map(move |d_start| {
@@ -1216,17 +953,12 @@ pub fn run(adapter: wgpu::Adapter, args: &ComputeNeighborsArgs) -> io::Result<()
     }
 
     pb.finish();
-
     timings.report("batch phase timings");
 
-    // --- Write output ---
     drop(runner);
     write_neighbors(args, results)
 }
 
-/// Upload the vectors at `rows` of `store` into `buffer` at offset 0, each row zero-padded to
-/// `padded_dims` elements. When no padding is needed the rows are written straight from the
-/// store's backing memory.
 fn write_vectors(
     queue: &wgpu::Queue,
     buffer: &wgpu::Buffer,
@@ -1249,13 +981,6 @@ fn write_vectors(
     }
 }
 
-/// Upload the vectors at `rows` of `store` into `buffer` at offset 0 in the tiled layout read by
-/// [`COOP_SHADER`]: rows are grouped into blocks of 16 (the last zero-padded), and each block
-/// stores its 16 x 16-dim sub-blocks contiguously in dim order, each sub-block row-major. So
-/// element (row r, dim k) of a block is at `(k / 16) * 256 + r * 16 + k % 16`, and each 16x16
-/// cooperative matrix load reads 512 contiguous bytes. Rows are zero-padded to `padded_dims`.
-///
-/// Blocks are tiled into `scratch` in parallel, then uploaded with one write.
 fn write_vectors_tiled(
     queue: &wgpu::Queue,
     buffer: &wgpu::Buffer,
@@ -1267,7 +992,6 @@ fn write_vectors_tiled(
     const BLOCK_ROWS: usize = 16;
     let dims = store.elem_stride();
     let block_len = BLOCK_ROWS * padded_dims;
-    // Every element is overwritten below, so stale contents need no clearing.
     scratch.resize(rows.len().div_ceil(BLOCK_ROWS) * block_len, f16::default());
     scratch
         .par_chunks_exact_mut(block_len)
@@ -1275,7 +999,6 @@ fn write_vectors_tiled(
         .for_each(|(b, tiled)| {
             let first = rows.start + b * BLOCK_ROWS;
             for r in 0..BLOCK_ROWS {
-                // Rows past the end of the batch are all padding.
                 let row = (first + r < rows.end).then(|| &store[first + r]);
                 for k in 0..padded_dims / DIM_TILE {
                     let src = row.map_or(&[][..], |v| {
@@ -1288,21 +1011,4 @@ fn write_vectors_tiled(
             }
         });
     queue.write_buffer(buffer, 0, bytemuck::cast_slice(scratch));
-}
-
-fn bgl_entry(
-    binding: u32,
-    ty: wgpu::BufferBindingType,
-    has_dynamic_offset: bool,
-) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset,
-            min_binding_size: None,
-        },
-        count: None,
-    }
 }

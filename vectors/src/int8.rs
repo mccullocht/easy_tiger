@@ -81,6 +81,13 @@ impl Default for Kernel {
     }
 }
 
+/// Maximum vector dimensionality supported by `i32` inner product accumulation.
+///
+/// Every component can be as large in magnitude as `i8::MIN` (-128), so `128 * 128 * d <= i32::MAX`
+/// holds up to `d = 131071`.
+pub const MAX_DIMENSIONS: usize =
+    (i32::MAX as usize) / ((i8::MIN as i32 * i8::MIN as i32) as usize);
+
 /// Vector coder for the `i8` format.
 ///
 /// While this does implement [`F32VectorCoder`] the `encode()` path is not fully implemented since
@@ -113,6 +120,20 @@ impl VectorCoder {
         let (header, vector_bytes) = out.split_at_mut(Self::HEADER_LEN);
         header.copy_from_slice(&l2_norm_sq.to_le_bytes());
         vector_bytes.copy_from_slice(bytemuck::cast_slice(vector));
+    }
+
+    /// Compute the exact `i32` inner product of `a` and `b`.
+    ///
+    /// *Panics* if `a.len() != b.len()`.
+    #[inline]
+    pub fn inner_product(&self, a: &[i8], b: &[i8]) -> i32 {
+        inner_product(self.0, a, b)
+    }
+
+    /// Compute the exact squared L2 norm of `vector`.
+    #[inline]
+    pub fn norm_sq(&self, vector: &[i8]) -> u32 {
+        inner_product(self.0, vector, vector) as u32
     }
 
     /// Convert an input `i8` vector to `f32` output the same way as a cast.
@@ -183,7 +204,7 @@ fn decode_vector(encoded: &[u8]) -> (u32, &[i8]) {
 
 /// Compute distance from the inner product and squared l2 norms of two vectors.
 #[inline]
-fn compute_distance(similarity: VectorSimilarity, ip: i32, norms_sq: (u32, u32)) -> f64 {
+pub fn compute_distance(similarity: VectorSimilarity, ip: i32, norms_sq: (u32, u32)) -> f64 {
     match similarity {
         // All inputs are integers so this is exact. The result can only be negative if a header is
         // inconsistent with the vector.

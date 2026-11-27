@@ -124,13 +124,15 @@ pub fn distance_loss(
         stats.error_sq_sum / stats.count as f64,
         stats.error_z_sum / stats.count as f64,
     );
-    for (&z, s) in Z_SCORES.iter().zip(stats.zstats.iter()) {
-        println!(
-            "Z={z:.2} in range {:5.2}% over estimate {:5.2}% under estimate {:5.2}%",
-            (s.in_range as f64 / stats.count as f64) * 100.0,
-            (s.over as f64 / stats.count as f64) * 100.0,
-            (s.under as f64 / stats.count as f64) * 100.0,
-        );
+    if stats.error_z_sum > 0.0 {
+        for (&z, s) in Z_SCORES.iter().zip(stats.zstats.iter()) {
+            println!(
+                "Z={z:.2} in range {:5.2}% over estimate {:5.2}% under estimate {:5.2}%",
+                (s.in_range as f64 / stats.count as f64) * 100.0,
+                (s.over as f64 / stats.count as f64) * 100.0,
+                (s.under as f64 / stats.count as f64) * 100.0,
+            );
+        }
     }
     Ok(())
 }
@@ -150,9 +152,11 @@ impl DistanceLossStats {
         self.count += 1;
         self.error_sum += diff.abs();
         self.error_sq_sum += diff.powi(2);
-        self.error_z_sum += diff.abs() / estimate.error;
-        for (s, &z) in self.zstats.iter_mut().zip(Z_SCORES.iter()) {
-            s.add_sample(actual, estimate, z);
+        if estimate.error > 0.0 {
+            self.error_z_sum += diff.abs() / estimate.error;
+            for (s, &z) in self.zstats.iter_mut().zip(Z_SCORES.iter()) {
+                s.add_sample(actual, estimate, z);
+            }
         }
     }
 }

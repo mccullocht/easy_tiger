@@ -3,7 +3,10 @@
 use core::f32;
 use std::borrow::Cow;
 
-use crate::{F32VectorCoder, QueryVectorDistance, VectorSimilarity, float32};
+use crate::{
+    F32VectorCoder, QueryVectorDistance, VectorSimilarity,
+    float32::{self, l2_norm},
+};
 
 const HEADER_LEN: usize = 4;
 
@@ -61,9 +64,15 @@ fn evt_max(d: usize) -> f32 {
     a + LAMBDA * b
 }
 
-pub struct Coder1;
+/// Coder with variants.
+/// * 0 is a close to the paper as possible.
+/// * 1 ouputs scale by l2_norm(v) / <v, q>
+/// * 2 doubles evt_max in initial scale to fix abs bias.
+/// * 3 replaces initial scale with sqrt(D) / l2_norm(v)
+#[derive(Default)]
+pub struct Coder1<const V: usize>;
 
-impl Coder1 {
+impl<const V: usize> Coder1<V> {
     /// Squared norm of each codebook entry.
     const CODEBOOK_SQ_NORMS: [f32; 16] = {
         let mut n = [0.0f32; 16];
@@ -80,12 +89,17 @@ impl Coder1 {
     };
 }
 
-impl F32VectorCoder for Coder1 {
+impl<const V: usize> F32VectorCoder for Coder1<V> {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
-        let scale = evt_max(vector.len()) / max_abs(vector);
+        let scale = match V {
+            2 => evt_max(vector.len() * 2) / max_abs(vector),
+            3 => (vector.len() as f32).sqrt() / l2_norm(vector),
+            _ => evt_max(vector.len()) / max_abs(vector),
+        };
         let (hdr, enc) = out.split_at_mut(HEADER_LEN);
         enc.fill(0);
         let mut enc_norm_sq = 0.0f32;
+        let mut v_dot_c = 0.0f32;
         for (c, o) in vector.as_chunks::<8>().0.iter().zip(enc.iter_mut()) {
             let c = c.as_chunks::<4>().0;
             for i in 0..2 {
@@ -94,13 +108,23 @@ impl F32VectorCoder for Coder1 {
                     *o = o.algebraic_mul(scale);
                 }
                 let code = select_code(&v);
-                enc_norm_sq = enc_norm_sq.algebraic_add(Self::CODEBOOK_SQ_NORMS[code]);
+                if V == 0 {
+                    enc_norm_sq = enc_norm_sq.algebraic_add(Self::CODEBOOK_SQ_NORMS[code]);
+                } else {
+                    for j in 0..4 {
+                        v_dot_c = c[i][j].mul_add(CODEBOOK[j][code], v_dot_c);
+                    }
+                }
                 *o |= (code << (i * 4)) as u8;
             }
         }
-        let l2_norm_sq = float32::l2_norm(vector).powi(2);
-        // XXX not sure if this is right or should be inverted.
-        hdr.copy_from_slice(&(l2_norm_sq / enc_norm_sq).sqrt().to_le_bytes());
+        let l2_norm_sq = float32::l2_norm(vector);
+        let scale = if V == 0 {
+            (l2_norm_sq / enc_norm_sq).sqrt()
+        } else {
+            l2_norm_sq / v_dot_c
+        };
+        hdr.copy_from_slice(&scale.to_le_bytes());
     }
 
     fn byte_len(&self, dimensions: usize) -> usize {
@@ -263,7 +287,7 @@ mod test {
     #[test]
     fn encode_header_and_codes() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0002);
-        let coder = Coder1;
+        let coder = Coder1::<0>;
 
         for dim in [64, 128, 256, 512] {
             for trial in 0..32 {
@@ -472,7 +496,7 @@ mod test {
     #[test]
     fn dot_distance_random_independent_pairs() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0007);
-        let coder = Coder1;
+        let coder = Coder1::<0>;
         let exact_fn = VectorSimilarity::Dot.distance_f32();
         const TRIALS: usize = 128;
 

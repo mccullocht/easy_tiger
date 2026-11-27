@@ -288,6 +288,10 @@ pub enum F32VectorCoding {
     ///
     /// Inputs should be randomly rotated before encoding (see [`prepare_vector`]).
     RSLM1,
+    /// RSLM with 1 bit per dimension.
+    ///
+    /// Inputs should be randomly rotated before encoding (see [`prepare_vector`]).
+    RSLM1A,
 }
 
 impl F32VectorCoding {
@@ -319,7 +323,8 @@ impl F32VectorCoding {
                 Box::new(turbo_quant::MSECoder::<8, _>::new(&codebooks::CODEBOOK8))
             }
             Self::I8 => Box::new(int8::VectorCoder::default()),
-            Self::RSLM1 => Box::new(rslm::Coder1),
+            Self::RSLM1 => Box::new(rslm::Coder1::<0>::default()),
+            Self::RSLM1A => Box::new(rslm::Coder1::<3>::default()),
         }
     }
 
@@ -351,7 +356,8 @@ impl F32VectorCoding {
             | (Self::TurboQuantM2, _)
             | (Self::TurboQuantM4, _)
             | (Self::TurboQuantM8, _)
-            | (Self::RSLM1, _) => return None,
+            | (Self::RSLM1, _)
+            | (Self::RSLM1A, _) => return None,
         };
         Some(dist)
     }
@@ -414,7 +420,9 @@ impl F32VectorCoding {
                 query,
                 &codebooks::CODEBOOK8,
             )),
-            (Self::RSLM1, _) => Box::new(rslm::QueryDistance1::new(similarity, query)),
+            (Self::RSLM1, _) | (Self::RSLM1A, _) => {
+                Box::new(rslm::QueryDistance1::new(similarity, query))
+            }
             (Self::I8, _) => panic!(
                 "asymmetric f32 queries are not supported for i8 vectors; \
                  encode the query as i8 and use query_distance_symmetric()"
@@ -472,7 +480,8 @@ impl F32VectorCoding {
             | (_, Self::TurboQuantM2)
             | (_, Self::TurboQuantM4)
             | (_, Self::TurboQuantM8)
-            | (_, Self::RSLM1) => return None,
+            | (_, Self::RSLM1)
+            | (_, Self::RSLM1A) => return None,
         };
         Some(dist)
     }
@@ -498,6 +507,7 @@ impl FromStr for F32VectorCoding {
             "tqm8" => Ok(Self::TurboQuantM8),
             "i8" => Ok(Self::I8),
             "rslm1" => Ok(Self::RSLM1),
+            "rslm1a" => Ok(Self::RSLM1A),
             _ => Err(input_err(format!("unknown vector coding {s}"))),
         }
     }
@@ -520,6 +530,7 @@ impl std::fmt::Display for F32VectorCoding {
             Self::TurboQuantM8 => write!(f, "tqm8"),
             Self::I8 => write!(f, "i8"),
             Self::RSLM1 => write!(f, "rslm1"),
+            Self::RSLM1A => write!(f, "rslm1a"),
         }
     }
 }

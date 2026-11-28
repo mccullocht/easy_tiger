@@ -158,7 +158,7 @@ impl<const V: usize> F32VectorCoder for Coder1<V> {
                 *o |= (code << (i * 4)) as u8;
             }
         }
-        let l2_norm_sq = float32::l2_norm(vector);
+        let l2_norm_sq = float32::l2_norm(vector).powi(2);
         let scale = if V == 0 {
             (l2_norm_sq / enc_norm_sq).sqrt()
         } else {
@@ -225,7 +225,10 @@ impl QueryVectorDistance for QueryDistance1 {
                             .algebraic_add(lut[1][c as usize >> 4])
                     },
                 );
-                dot.algebraic_mul(norm_scale).mul_add(-0.5, 0.5).into()
+                dot.algebraic_mul(norm_scale)
+                    .mul_add(-0.5, 0.5)
+                    .clamp(0.0, 1.0)
+                    .into()
             }
             VectorSimilarity::Euclidean => todo!(),
         }

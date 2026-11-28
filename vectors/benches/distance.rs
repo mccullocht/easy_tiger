@@ -345,7 +345,11 @@ fn rslm_benchmarks(c: &mut Criterion) {
     // TurboQuant requires inputs to be randomly rotated before encoding, and only supports
     // asymmetric (query) distance. There is no symmetric "doc" distance to benchmark.
     let rotator = Rotator::with_kernel(DIMENSIONS, SEED, Kernel::default());
-    let formats = [F32VectorCoding::RSLM1A, F32VectorCoding::RSLM2A];
+    let formats = [
+        F32VectorCoding::RSLM1A,
+        F32VectorCoding::RSLM2A,
+        F32VectorCoding::RSLM4A,
+    ];
 
     for encoding in formats {
         for sim in VectorSimilarity::all() {

@@ -46,6 +46,11 @@ macro_rules! declare_codebook {
                     decode,
                 }
             }
+
+            #[allow(dead_code)]
+            pub const fn values(&self) -> &[f32; $len * 2] {
+                &self.decode
+            }
         }
 
         impl Codebook for $name {

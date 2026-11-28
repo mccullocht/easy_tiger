@@ -348,8 +348,7 @@ fn rslm_benchmarks(c: &mut Criterion) {
     let formats = [F32VectorCoding::RSLM1, F32VectorCoding::RSLM1A];
 
     for encoding in formats {
-        // XXX fix for euclidean
-        for sim in [VectorSimilarity::Dot] {
+        for sim in VectorSimilarity::all() {
             let (a, b) = generate_test_vectors(DIMENSIONS);
             let a = prepare_vector(a, Some(&rotator), sim.angular(), None);
             let b = prepare_vector(b, Some(&rotator), sim.angular(), None);

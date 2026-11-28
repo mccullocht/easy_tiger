@@ -186,34 +186,45 @@ impl<const V: usize> F32VectorCoder for Coder1<V> {
     }
 }
 
-pub struct QueryDistance1<'a> {
+pub struct QueryDistance1 {
     similarity: VectorSimilarity,
-    query: Cow<'a, [f32]>,
+    lut: Vec<[f32; 16]>,
 }
 
-impl<'a> QueryDistance1<'a> {
-    pub fn new(similarity: VectorSimilarity, query: Cow<'a, [f32]>) -> Self {
-        Self { similarity, query }
+impl QueryDistance1 {
+    pub fn new(similarity: VectorSimilarity, query: Cow<'_, [f32]>) -> Self {
+        let lut = query
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|q| {
+                let mut d4_lut = [0.0f32; 16];
+                for i in 0..16 {
+                    d4_lut[i] = q
+                        .iter()
+                        .zip(Codebook1::BY_CODE[i].iter())
+                        .fold(0.0f32, |ip, (&q, &c)| q.mul_add(c, ip));
+                }
+                d4_lut
+            })
+            .collect();
+        Self { similarity, lut }
     }
 }
 
-impl QueryVectorDistance for QueryDistance1<'_> {
+impl QueryVectorDistance for QueryDistance1 {
     fn distance(&self, vector: &[u8]) -> f64 {
         let (hdr, v) = vector.split_at(HEADER_LEN);
         let norm_scale = f32::from_le_bytes(hdr.try_into().unwrap());
         match self.similarity {
             VectorSimilarity::Dot => {
-                let dot = v
-                    .iter()
-                    .flat_map(|&c| {
-                        [
-                            Codebook1::BY_CODE[c as usize & 0xf],
-                            Codebook1::BY_CODE[c as usize >> 4],
-                        ]
-                    })
-                    .flatten()
-                    .zip(self.query.iter())
-                    .fold(0.0f32, |dot, (d, &q)| d.mul_add(q, dot));
+                let dot = v.iter().zip(self.lut.as_chunks::<2>().0.iter()).fold(
+                    0.0f32,
+                    |dot, (&c, lut)| {
+                        dot.algebraic_add(lut[0][c as usize & 0xf])
+                            .algebraic_add(lut[1][c as usize >> 4])
+                    },
+                );
                 dot.algebraic_mul(norm_scale).mul_add(-0.5, 0.5).into()
             }
             VectorSimilarity::Euclidean => todo!(),

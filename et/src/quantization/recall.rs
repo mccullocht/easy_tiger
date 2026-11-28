@@ -302,7 +302,7 @@ fn select_center_for_doc(
             centers
                 .iter()
                 .enumerate()
-                .map(|(i, c)| (i, dist.distance_f32(doc, &c)))
+                .map(|(i, c)| (i, dist.distance_f32(doc, c)))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(i, _)| i)
                 .unwrap()

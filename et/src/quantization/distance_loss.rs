@@ -234,7 +234,7 @@ impl Add<DistanceLossStats> for DistanceLossStats {
             zstats: self
                 .zstats
                 .into_iter()
-                .zip(rhs.zstats.into_iter())
+                .zip(rhs.zstats)
                 .map(|(a, b)| a + b)
                 .collect(),
         }

@@ -33,6 +33,24 @@ struct Header {
 impl Header {
     const LEN: usize = 12;
 
+    fn new(norm: f32, v_dot_q: f32, enc_norm_sq: f32) -> Self {
+        let l2_norm_sq = norm as f64 * norm as f64;
+        let (scale, perp_error) = if v_dot_q > 0.0 {
+            let scale = l2_norm_sq / v_dot_q as f64;
+            // Because `scale = ‖v‖² / ⟨v, q⟩`, the residual `scale * q - v` is orthogonal to `v`,
+            // so `‖scale * q - v‖² = scale² · ‖q‖² - ‖v‖²`.
+            let perp_error_sq = (scale * scale * enc_norm_sq as f64 - l2_norm_sq).max(0.0);
+            (scale as f32, perp_error_sq.sqrt() as f32)
+        } else {
+            (0.0, 0.0)
+        };
+        Self {
+            l2_norm: norm,
+            scale,
+            perp_error,
+        }
+    }
+
     fn split_mut(bytes: &mut [u8]) -> (&mut [u8; Self::LEN], &mut [u8]) {
         let (hbytes, vbytes) = bytes.split_at_mut(Self::LEN);
         (&mut hbytes.as_chunks_mut::<{ Self::LEN }>().0[0], vbytes)
@@ -59,21 +77,11 @@ impl Header {
     }
 }
 
-fn header_from_encode(norm: f32, v_dot_q: f32, enc_norm_sq: f32) -> Header {
-    let l2_norm_sq = norm as f64 * norm as f64;
-    let (scale, perp_error) = if v_dot_q > 0.0 {
-        let scale = l2_norm_sq / v_dot_q as f64;
-        // Because `scale = ‖v‖² / ⟨v, q⟩`, the residual `scale * q - v` is orthogonal to `v`,
-        // so `‖scale * q - v‖² = scale² · ‖q‖² - ‖v‖²`.
-        let perp_error_sq = (scale * scale * enc_norm_sq as f64 - l2_norm_sq).max(0.0);
-        (scale as f32, perp_error_sq.sqrt() as f32)
-    } else {
-        (0.0, 0.0)
-    };
-    Header {
-        l2_norm: norm,
-        scale,
-        perp_error,
+#[inline]
+fn distance_from_l2(similarity: VectorSimilarity, l2_dist: f64) -> f64 {
+    match similarity {
+        VectorSimilarity::Euclidean => crate::sanitize_distance(l2_dist, false).max(0.0),
+        VectorSimilarity::Dot => crate::sanitize_distance(0.25 * l2_dist, true).clamp(0.0, 1.0),
     }
 }
 
@@ -141,11 +149,7 @@ impl LutQueryDistance {
         // Compute squared l2 distance even for angular similarity: centering is a shared
         // translation that cancels in l2 distance, and for unit vectors ‖q - d‖² = 2 - 2⟨q, d⟩.
         let l2_dist = self.l2_norm_sq + (hdr.l2_norm as f64).powi(2) - 2.0 * dot;
-        let d = match self.similarity {
-            VectorSimilarity::Euclidean => l2_dist,
-            VectorSimilarity::Dot => (0.25 * l2_dist).clamp(0.0, 1.0),
-        };
-        crate::sanitize_distance(d, self.similarity.angular())
+        distance_from_l2(self.similarity, l2_dist)
     }
 
     #[inline]
@@ -172,6 +176,7 @@ impl LutQueryDistance {
 struct Codebook1;
 
 impl Codebook1 {
+    #[allow(clippy::excessive_precision)]
     const BY_COMPONENT: [[f32; 16]; 4] = [
         [
             -0.667223, -0.000491, 1.188668, -0.467725, -0.229568, 0.511224, 1.366460, -0.532846,
@@ -278,7 +283,7 @@ impl F32VectorCoder for Coder1 {
                 *o |= (code << (i * 4)) as u8;
             }
         }
-        header_from_encode(norm, v_dot_q, enc_norm_sq).encode(hdr);
+        Header::new(norm, v_dot_q, enc_norm_sq).encode(hdr);
     }
 
     fn byte_len(&self, dimensions: usize) -> usize {
@@ -369,6 +374,7 @@ impl QueryVectorDistance for QueryDistance1 {
 struct Codebook2;
 
 impl Codebook2 {
+    #[allow(clippy::excessive_precision)]
     const BY_COMPONENT: [[f32; 16]; 2] = [
         [
             -0.495701, -0.867608, -0.972934, 0.137670, -0.003935, 1.302806, -1.734326, 0.936089,
@@ -467,7 +473,7 @@ impl F32VectorCoder for Coder2 {
                 *o |= (code << (i * 4)) as u8;
             }
         }
-        header_from_encode(norm, v_dot_q, enc_norm_sq).encode(hdr);
+        Header::new(norm, v_dot_q, enc_norm_sq).encode(hdr);
     }
 
     fn byte_len(&self, dimensions: usize) -> usize {
@@ -618,7 +624,7 @@ impl F32VectorCoder for Coder4 {
                 .algebraic_add(CB4_SQ_NORMS[c1 as usize]);
             *o = c0 | (c1 << 4);
         }
-        header_from_encode(norm, v_dot_q, enc_norm_sq).encode(hdr);
+        Header::new(norm, v_dot_q, enc_norm_sq).encode(hdr);
     }
 
     fn byte_len(&self, dimensions: usize) -> usize {
@@ -801,11 +807,7 @@ impl QueryDistance4 {
             .inner_product(&self.query_i8, self.query_head_sum, v);
         let dot = ip as f64 * self.dot_scale as f64 * hdr.scale as f64;
         let l2_dist = self.l2_norm_sq + (hdr.l2_norm as f64).powi(2) - 2.0 * dot;
-        let d = match self.similarity {
-            VectorSimilarity::Euclidean => l2_dist,
-            VectorSimilarity::Dot => (0.25 * l2_dist).clamp(0.0, 1.0),
-        };
-        crate::sanitize_distance(d, self.similarity.angular())
+        distance_from_l2(self.similarity, l2_dist)
     }
 }
 
@@ -978,11 +980,11 @@ mod test {
                         .sum();
                     assert_abs_diff_eq!(chosen_mse, best_mse, epsilon = 1e-5);
 
-                    for j in 0..4 {
-                        let c = Codebook1::BY_CODE[code][j] as f64;
+                    for (&c, &x) in Codebook1::BY_CODE[code].iter().zip(chunk) {
+                        let c = c as f64;
                         recon_norm_sq += c * c;
-                        v_dot_q += c * chunk[j] as f64;
-                        let r = hdr.scale as f64 * c - chunk[j] as f64;
+                        v_dot_q += c * x as f64;
+                        let r = hdr.scale as f64 * c - x as f64;
                         residual_sq += r * r;
                     }
                     assert!(code < 16, "dim={dim} trial={trial} block={block_idx}");
@@ -1030,10 +1032,10 @@ mod test {
             let mut v_dot_q = 0.0f64;
             let mut residual_sq = 0.0f64;
             for (&code, chunk) in codes.iter().zip(v.as_chunks::<4>().0) {
-                for j in 0..4 {
-                    let c = Codebook1::BY_CODE[code][j] as f64;
-                    v_dot_q += chunk[j] as f64 * c;
-                    let r = hdr.scale as f64 * c - chunk[j] as f64;
+                for (&c, &x) in Codebook1::BY_CODE[code].iter().zip(chunk) {
+                    let c = c as f64;
+                    v_dot_q += x as f64 * c;
+                    let r = hdr.scale as f64 * c - x as f64;
                     residual_sq += r * r;
                 }
             }
@@ -1632,11 +1634,11 @@ mod test {
                             .sum();
                         assert_abs_diff_eq!(chosen_mse, best_mse, epsilon = 1e-5);
 
-                        for j in 0..2 {
-                            let c = Codebook2::BY_CODE[code][j] as f64;
+                        for (&c, &x) in Codebook2::BY_CODE[code].iter().zip(chunk) {
+                            let c = c as f64;
                             recon_norm_sq += c * c;
-                            v_dot_q += chunk[j] as f64 * c;
-                            let r = hdr.scale as f64 * c - chunk[j] as f64;
+                            v_dot_q += x as f64 * c;
+                            let r = hdr.scale as f64 * c - x as f64;
                             residual_sq += r * r;
                         }
                         assert!(code < 16, "dim={dim} trial={trial} block={block_idx}");
@@ -1684,10 +1686,10 @@ mod test {
                 let mut v_dot_q = 0.0f64;
                 let mut residual_sq = 0.0f64;
                 for (&code, chunk) in codes.iter().zip(v.as_chunks::<2>().0) {
-                    for j in 0..2 {
-                        let c = Codebook2::BY_CODE[code][j] as f64;
-                        v_dot_q += chunk[j] as f64 * c;
-                        let r = hdr.scale as f64 * c - chunk[j] as f64;
+                    for (&c, &x) in Codebook2::BY_CODE[code].iter().zip(chunk) {
+                        let c = c as f64;
+                        v_dot_q += x as f64 * c;
+                        let r = hdr.scale as f64 * c - x as f64;
                         residual_sq += r * r;
                     }
                 }

@@ -114,7 +114,11 @@ fn int8_benchmarks(c: &mut Criterion) {
 fn rslm_benchmarks(c: &mut Criterion) {
     let rotator = Rotator::with_kernel(DIMENSIONS, SEED, Kernel::default());
     let vector = prepare_vector(generate_test_vector(DIMENSIONS), Some(&rotator), true, None);
-    for format in [F32VectorCoding::RSLM1, F32VectorCoding::RSLM1A] {
+    for format in [
+        F32VectorCoding::RSLM1,
+        F32VectorCoding::RSLM1A,
+        F32VectorCoding::RSLM2A,
+    ] {
         benchmark_coding_vector(c, format, &vector, None);
     }
 }

@@ -1,10 +1,9 @@
 //! Implementation of RSLM https://arxiv.org/pdf/2608.30384
 
-use core::f32;
 use std::borrow::Cow;
 
 use crate::{
-    F32VectorCoder, QueryVectorDistance, VectorSimilarity,
+    EstimatedDistance, F32VectorCoder, QueryVectorDistance, VectorSimilarity,
     float32::{self, l2_norm},
 };
 
@@ -12,10 +11,12 @@ use crate::{
 struct Header {
     l2_norm: f32,
     scale: f32,
+    /// L2 norm of the quantization residual `scale * q - v` (orthogonal to `v`).
+    perp_error: f32,
 }
 
 impl Header {
-    const LEN: usize = 8;
+    const LEN: usize = 12;
 
     fn split_mut(bytes: &mut [u8]) -> (&mut [u8; Self::LEN], &mut [u8]) {
         let (hbytes, vbytes) = bytes.split_at_mut(Self::LEN);
@@ -26,6 +27,7 @@ impl Header {
         let parts = out.as_chunks_mut::<4>().0;
         parts[0] = self.l2_norm.to_le_bytes();
         parts[1] = self.scale.to_le_bytes();
+        parts[2] = self.perp_error.to_le_bytes();
     }
 
     fn decode(raw: &[u8]) -> (Self, &[u8]) {
@@ -35,9 +37,119 @@ impl Header {
             Self {
                 l2_norm: f32::from_le_bytes(parts[0]),
                 scale: f32::from_le_bytes(parts[1]),
+                perp_error: f32::from_le_bytes(parts[2]),
             },
             vbytes,
         )
+    }
+}
+
+fn header_from_encode(norm: f32, v_dot_q: f32, enc_norm_sq: f32) -> Header {
+    let l2_norm_sq = norm as f64 * norm as f64;
+    let (scale, perp_error) = if v_dot_q > 0.0 {
+        let scale = l2_norm_sq / v_dot_q as f64;
+        // Because `scale = ‖v‖² / ⟨v, q⟩`, the residual `scale * q - v` is orthogonal to `v`,
+        // so `‖scale * q - v‖² = scale² · ‖q‖² - ‖v‖²`.
+        let perp_error_sq = (scale * scale * enc_norm_sq as f64 - l2_norm_sq).max(0.0);
+        (scale as f32, perp_error_sq.sqrt() as f32)
+    } else {
+        (0.0, 0.0)
+    };
+    Header {
+        l2_norm: norm,
+        scale,
+        perp_error,
+    }
+}
+
+struct LutQueryDistance {
+    similarity: VectorSimilarity,
+    lut: Vec<[u8; 16]>,
+    l2_norm_sq: f32,
+    error_mult: f32,
+    delta: f32,
+    bias: f32,
+}
+
+impl LutQueryDistance {
+    fn from_raw_lut(
+        similarity: VectorSimilarity,
+        query: &[f32],
+        raw_lut: Vec<[f32; 16]>,
+        lo: f32,
+        hi: f32,
+    ) -> Self {
+        let query_norm = float32::l2_norm(query);
+        let l2_norm_sq = query_norm * query_norm;
+        let error_mult = match similarity {
+            VectorSimilarity::Dot => 0.5,
+            VectorSimilarity::Euclidean => 2.0,
+        } * query_norm
+            / ((query.len().max(2) - 1) as f32).sqrt();
+
+        let range = hi - lo;
+        let (delta, inv_delta) = if range > 0.0 && range.is_finite() {
+            (range / 255.0, 255.0 / range)
+        } else {
+            (0.0, 0.0)
+        };
+        let bias = if lo.is_finite() {
+            lo * raw_lut.len() as f32
+        } else {
+            0.0
+        };
+        let lut = raw_lut
+            .into_iter()
+            .map(|row| row.map(|v| ((v - lo) * inv_delta).round().clamp(0.0, 255.0) as u8))
+            .collect();
+
+        Self {
+            similarity,
+            lut,
+            l2_norm_sq,
+            error_mult,
+            delta,
+            bias,
+        }
+    }
+
+    #[inline]
+    fn distance_with_header(&self, hdr: Header, v: &[u8]) -> f64 {
+        let sum = v
+            .iter()
+            .zip(self.lut.as_chunks::<2>().0.iter())
+            .fold(0u32, |sum, (&c, lut)| {
+                sum + lut[0][c as usize & 0xf] as u32 + lut[1][c as usize >> 4] as u32
+            });
+        let dot = self.delta.mul_add(sum as f32, self.bias) as f64 * hdr.scale as f64;
+        // Compute squared l2 distance even for angular similarity: centering is a shared
+        // translation that cancels in l2 distance, and for unit vectors ‖q - d‖² = 2 - 2⟨q, d⟩.
+        let l2_dist = self.l2_norm_sq as f64 + (hdr.l2_norm as f64).powi(2) - 2.0 * dot;
+        let d = match self.similarity {
+            VectorSimilarity::Euclidean => l2_dist,
+            VectorSimilarity::Dot => (0.25 * l2_dist).clamp(0.0, 1.0),
+        };
+        crate::sanitize_distance(d, self.similarity.angular())
+    }
+
+    #[inline]
+    fn distance(&self, vector: &[u8]) -> f64 {
+        let (hdr, v) = Header::decode(vector);
+        self.distance_with_header(hdr, v)
+    }
+
+    #[inline]
+    fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+        let (hdr, v) = Header::decode(vector);
+        let error = self.error_mult as f64 * hdr.perp_error as f64;
+        EstimatedDistance {
+            distance: self.distance_with_header(hdr, v),
+            error: if error.is_finite() {
+                error.max(0.0)
+            } else {
+                0.0
+            },
+        }
     }
 }
 
@@ -77,6 +189,20 @@ impl Codebook1 {
         table
     };
 
+    const SQ_NORMS: [f32; 16] = {
+        let mut n = [0.0f32; 16];
+        let mut i = 0;
+        while i < 16 {
+            let mut j = 0;
+            while j < 4 {
+                n[i] += Self::BY_COMPONENT[j][i] * Self::BY_COMPONENT[j][i];
+                j += 1;
+            }
+            i += 1;
+        }
+        n
+    };
+
     #[inline]
     fn select_code(v: &[f32; 4]) -> usize {
         let mut mse = [0.0f32; 16];
@@ -95,122 +221,39 @@ impl Codebook1 {
     }
 }
 
-/// Codebook for groups of 4 dimensions, stored component-major.
-// XXX remove me.
-const CODEBOOK: [[f32; 16]; 4] = [
-    [
-        -0.667223, -0.000491, 1.188668, -0.467725, -0.229568, 0.511224, 1.366460, -0.532846,
-        0.698791, 0.173459, -1.366599, -0.683748, -1.431984, 0.013678, 0.228653, 1.178144,
-    ],
-    [
-        -1.156572, -0.000645, -0.673327, 0.209985, -1.455663, -1.060941, -0.348822, 0.303232,
-        1.232136, -0.451141, -0.395756, 1.503576, 0.286363, 0.749156, 0.377476, 0.832109,
-    ],
-    [
-        0.867890, -0.001313, 0.886783, -0.069217, -0.377640, -0.839085, -0.473865, -0.567821,
-        0.409275, 1.204719, -0.898790, -0.367668, 0.771768, 1.416614, -1.638933, -0.293186,
-    ],
-    [
-        0.619376, -0.002269, 0.485405, 1.624921, -0.769526, 0.904128, -0.835606, -1.482903,
-        -0.842221, -1.121391, 0.266300, 0.225374, -0.418472, 0.582220, -0.070251, 0.860906,
-    ],
-];
-
-fn max_abs(v: &[f32]) -> f32 {
-    v.iter()
-        .copied()
-        .map(f32::abs)
-        .max_by(f32::total_cmp)
-        .unwrap()
-}
-
-fn evt_max(d: usize) -> f32 {
-    const LAMBDA: f32 = 0.57721566;
-    let ln_d = (d as f32).ln();
-    let sqrt_2_ln_d = (2.0 * ln_d).sqrt();
-    let a = sqrt_2_ln_d - ((ln_d.ln() + (4.0 * f32::consts::PI).ln()) / (2.0 * sqrt_2_ln_d));
-    let b = 1.0 / sqrt_2_ln_d;
-    a + LAMBDA * b
-}
-
-/// Coder with variants.
-/// * 0 is a close to the paper as possible.
-/// * 1 ouputs scale by l2_norm(v) / <v, q>
-/// * 2 doubles evt_max in initial scale to fix abs bias.
-/// * 3 replaces initial scale with sqrt(D) / l2_norm(v)
+/// RSLM1a: 1 bit per dimension using a 4D codebook.
 #[derive(Default)]
-pub struct Coder1<const V: usize>;
+pub struct Coder1;
 
-impl<const V: usize> Coder1<V> {
-    /// Squared norm of each codebook entry.
-    // XXX move this too.
-    const CODEBOOK_SQ_NORMS: [f32; 16] = {
-        let mut n = [0.0f32; 16];
-        let mut i = 0;
-        while i < 16 {
-            let mut j = 0;
-            while j < 4 {
-                n[i] += CODEBOOK[j][i] * CODEBOOK[j][i];
-                j += 1;
-            }
-            i += 1;
-        }
-        n
-    };
-}
-
-impl<const V: usize> F32VectorCoder for Coder1<V> {
+impl F32VectorCoder for Coder1 {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
         let norm = l2_norm(vector);
         let input_scale = if norm > 0.0 {
-            match V {
-                2 => evt_max(vector.len() * 2) / max_abs(vector),
-                3 => (vector.len() as f32).sqrt() / norm,
-                _ => evt_max(vector.len()) / max_abs(vector),
-            }
+            (vector.len() as f32).sqrt() / norm
         } else {
             0.0
         };
         let (hdr, enc) = Header::split_mut(out);
         enc.fill(0);
-        let mut enc_norm_sq = 0.0f32;
         let mut v_dot_q = 0.0f32;
+        let mut enc_norm_sq = 0.0f32;
         for (c, o) in vector.as_chunks::<8>().0.iter().zip(enc.iter_mut()) {
             let c = c.as_chunks::<4>().0;
-            for i in 0..2 {
-                let mut v = c[i];
+            for (i, &chunk) in c.iter().enumerate() {
+                let mut v = chunk;
                 for o in v.iter_mut() {
                     *o = o.algebraic_mul(input_scale);
                 }
                 let code = Codebook1::select_code(&v);
-                if V == 0 {
-                    enc_norm_sq = enc_norm_sq.algebraic_add(Self::CODEBOOK_SQ_NORMS[code]);
-                } else {
-                    let q = Codebook1::BY_CODE[code];
-                    for j in 0..4 {
-                        v_dot_q = c[i][j].mul_add(q[j], v_dot_q);
-                    }
+                let q = Codebook1::BY_CODE[code];
+                for j in 0..4 {
+                    v_dot_q = chunk[j].mul_add(q[j], v_dot_q);
                 }
+                enc_norm_sq = enc_norm_sq.algebraic_add(Codebook1::SQ_NORMS[code]);
                 *o |= (code << (i * 4)) as u8;
             }
         }
-        let l2_norm_sq = norm * norm;
-        let scale = if V == 0 {
-            if enc_norm_sq > 0.0 {
-                (l2_norm_sq / enc_norm_sq).sqrt()
-            } else {
-                0.0
-            }
-        } else if v_dot_q > 0.0 {
-            l2_norm_sq / v_dot_q
-        } else {
-            0.0
-        };
-        Header {
-            l2_norm: norm,
-            scale,
-        }
-        .encode(hdr);
+        header_from_encode(norm, v_dot_q, enc_norm_sq).encode(hdr);
     }
 
     fn byte_len(&self, dimensions: usize) -> usize {
@@ -232,82 +275,47 @@ impl<const V: usize> F32VectorCoder for Coder1<V> {
     }
 }
 
-pub struct QueryDistance1 {
-    similarity: VectorSimilarity,
-    lut: Vec<[u8; 16]>,
-    l2_norm_sq: f32,
-    delta: f32,
-    bias: f32,
-}
+pub struct QueryDistance1(LutQueryDistance);
 
 impl QueryDistance1 {
     pub fn new(similarity: VectorSimilarity, query: Cow<'_, [f32]>) -> Self {
-        let l2_norm_sq = float32::l2_norm(query.as_ref()).powi(2);
-        let mut lo = <f32>::INFINITY;
-        let mut hi = <f32>::NEG_INFINITY;
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
         let raw_lut: Vec<[f32; 16]> = query
             .as_chunks::<4>()
             .0
             .iter()
             .map(|q| {
                 let mut d4_lut = [0.0f32; 16];
-                for i in 0..16 {
+                for (slot, code) in d4_lut.iter_mut().zip(Codebook1::BY_CODE.iter()) {
                     let ip = q
                         .iter()
-                        .zip(Codebook1::BY_CODE[i].iter())
+                        .zip(code.iter())
                         .fold(0.0f32, |ip, (&q, &c)| q.mul_add(c, ip));
                     lo = lo.min(ip);
                     hi = hi.max(ip);
-                    d4_lut[i] = ip;
+                    *slot = ip;
                 }
                 d4_lut
             })
             .collect();
-
-        let range = hi - lo;
-        let (delta, inv_delta) = if range > 0.0 && range.is_finite() {
-            (range / 255.0, 255.0 / range)
-        } else {
-            (0.0, 0.0)
-        };
-        let bias = if lo.is_finite() {
-            lo * raw_lut.len() as f32
-        } else {
-            0.0
-        };
-        let lut = raw_lut
-            .into_iter()
-            .map(|row| row.map(|v| ((v - lo) * inv_delta).round().clamp(0.0, 255.0) as u8))
-            .collect();
-
-        Self {
+        Self(LutQueryDistance::from_raw_lut(
             similarity,
-            lut,
-            l2_norm_sq,
-            delta,
-            bias,
-        }
+            query.as_ref(),
+            raw_lut,
+            lo,
+            hi,
+        ))
     }
 }
 
 impl QueryVectorDistance for QueryDistance1 {
     fn distance(&self, vector: &[u8]) -> f64 {
-        let (hdr, v) = Header::decode(vector);
-        let sum = v
-            .iter()
-            .zip(self.lut.as_chunks::<2>().0.iter())
-            .fold(0u32, |sum, (&c, lut)| {
-                sum + lut[0][c as usize & 0xf] as u32 + lut[1][c as usize >> 4] as u32
-            });
-        let dot = self.delta.mul_add(sum as f32, self.bias) as f64 * hdr.scale as f64;
-        // Compute squared l2 distance even for angular similarity: centering is a shared
-        // translation that cancels in l2 distance, and for unit vectors ‖q - d‖² = 2 - 2⟨q, d⟩.
-        let l2_dist = self.l2_norm_sq as f64 + (hdr.l2_norm as f64).powi(2) - 2.0 * dot;
-        let d = match self.similarity {
-            VectorSimilarity::Euclidean => l2_dist,
-            VectorSimilarity::Dot => (0.25 * l2_dist).clamp(0.0, 1.0),
-        };
-        crate::sanitize_distance(d, self.similarity.angular())
+        self.0.distance(vector)
+    }
+
+    fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+        self.0.estimated_distance(vector)
     }
 }
 
@@ -339,6 +347,20 @@ impl Codebook2 {
         table
     };
 
+    const SQ_NORMS: [f32; 16] = {
+        let mut n = [0.0f32; 16];
+        let mut i = 0;
+        while i < 16 {
+            let mut j = 0;
+            while j < 2 {
+                n[i] += Self::BY_COMPONENT[j][i] * Self::BY_COMPONENT[j][i];
+                j += 1;
+            }
+            i += 1;
+        }
+        n
+    };
+
     #[inline]
     fn select_code(v: &[f32; 2]) -> usize {
         let mut mse = [0.0f32; 16];
@@ -357,7 +379,7 @@ impl Codebook2 {
     }
 }
 
-/// RSLM2a
+/// RSLM2a: 2 bits per dimension using a 2D codebook.
 #[derive(Default)]
 pub struct Coder2;
 
@@ -372,32 +394,24 @@ impl F32VectorCoder for Coder2 {
         let (hdr, enc) = Header::split_mut(out);
         enc.fill(0);
         let mut v_dot_q = 0.0f32;
+        let mut enc_norm_sq = 0.0f32;
         for (c, o) in vector.as_chunks::<4>().0.iter().zip(enc.iter_mut()) {
             let c = c.as_chunks::<2>().0;
-            for i in 0..2 {
-                let mut v = c[i];
+            for (i, &chunk) in c.iter().enumerate() {
+                let mut v = chunk;
                 for o in v.iter_mut() {
                     *o = o.algebraic_mul(input_scale);
                 }
                 let code = Codebook2::select_code(&v);
                 let q = Codebook2::BY_CODE[code];
                 for j in 0..2 {
-                    v_dot_q = c[i][j].mul_add(q[j], v_dot_q);
+                    v_dot_q = chunk[j].mul_add(q[j], v_dot_q);
                 }
+                enc_norm_sq = enc_norm_sq.algebraic_add(Codebook2::SQ_NORMS[code]);
                 *o |= (code << (i * 4)) as u8;
             }
         }
-        let l2_norm_sq = norm * norm;
-        let scale = if v_dot_q > 0.0 {
-            l2_norm_sq / v_dot_q
-        } else {
-            0.0
-        };
-        Header {
-            l2_norm: norm,
-            scale,
-        }
-        .encode(hdr);
+        header_from_encode(norm, v_dot_q, enc_norm_sq).encode(hdr);
     }
 
     fn byte_len(&self, dimensions: usize) -> usize {
@@ -419,82 +433,47 @@ impl F32VectorCoder for Coder2 {
     }
 }
 
-pub struct QueryDistance2 {
-    similarity: VectorSimilarity,
-    lut: Vec<[u8; 16]>,
-    l2_norm_sq: f32,
-    delta: f32,
-    bias: f32,
-}
+pub struct QueryDistance2(LutQueryDistance);
 
 impl QueryDistance2 {
     pub fn new(similarity: VectorSimilarity, query: Cow<'_, [f32]>) -> Self {
-        let l2_norm_sq = float32::l2_norm(query.as_ref()).powi(2);
-        let mut lo = <f32>::INFINITY;
-        let mut hi = <f32>::NEG_INFINITY;
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
         let raw_lut: Vec<[f32; 16]> = query
             .as_chunks::<2>()
             .0
             .iter()
             .map(|q| {
-                let mut d4_lut = [0.0f32; 16];
-                for i in 0..16 {
+                let mut d2_lut = [0.0f32; 16];
+                for (slot, code) in d2_lut.iter_mut().zip(Codebook2::BY_CODE.iter()) {
                     let ip = q
                         .iter()
-                        .zip(Codebook2::BY_CODE[i].iter())
+                        .zip(code.iter())
                         .fold(0.0f32, |ip, (&q, &c)| q.mul_add(c, ip));
                     lo = lo.min(ip);
                     hi = hi.max(ip);
-                    d4_lut[i] = ip;
+                    *slot = ip;
                 }
-                d4_lut
+                d2_lut
             })
             .collect();
-
-        let range = hi - lo;
-        let (delta, inv_delta) = if range > 0.0 && range.is_finite() {
-            (range / 255.0, 255.0 / range)
-        } else {
-            (0.0, 0.0)
-        };
-        let bias = if lo.is_finite() {
-            lo * raw_lut.len() as f32
-        } else {
-            0.0
-        };
-        let lut = raw_lut
-            .into_iter()
-            .map(|row| row.map(|v| ((v - lo) * inv_delta).round().clamp(0.0, 255.0) as u8))
-            .collect();
-
-        Self {
+        Self(LutQueryDistance::from_raw_lut(
             similarity,
-            lut,
-            l2_norm_sq,
-            delta,
-            bias,
-        }
+            query.as_ref(),
+            raw_lut,
+            lo,
+            hi,
+        ))
     }
 }
 
 impl QueryVectorDistance for QueryDistance2 {
     fn distance(&self, vector: &[u8]) -> f64 {
-        let (hdr, v) = Header::decode(vector);
-        let sum = v
-            .iter()
-            .zip(self.lut.as_chunks::<2>().0.iter())
-            .fold(0u32, |sum, (&c, lut)| {
-                sum + lut[0][c as usize & 0xf] as u32 + lut[1][c as usize >> 4] as u32
-            });
-        let dot = self.delta.mul_add(sum as f32, self.bias) as f64 * hdr.scale as f64;
-        // Compute squared l2 distance even for angular similarity: centering is a shared
-        // translation that cancels in l2 distance, and for unit vectors ‖q - d‖² = 2 - 2⟨q, d⟩.
-        let l2_dist = self.l2_norm_sq as f64 + (hdr.l2_norm as f64).powi(2) - 2.0 * dot;
-        let d = match self.similarity {
-            VectorSimilarity::Euclidean => l2_dist,
-            VectorSimilarity::Dot => (0.25 * l2_dist).clamp(0.0, 1.0),
-        };
-        crate::sanitize_distance(d, self.similarity.angular())
+        self.0.distance(vector)
+    }
+
+    fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+        self.0.estimated_distance(vector)
     }
 }
 
@@ -510,10 +489,7 @@ mod test {
         prepare_vector,
     };
 
-    use super::{
-        CODEBOOK, Codebook2, Coder1, Coder2, Header, QueryDistance1, QueryDistance2, evt_max,
-        max_abs,
-    };
+    use super::{Codebook1, Codebook2, Coder1, Coder2, Header, QueryDistance1, QueryDistance2};
 
     fn standard_normal_vec(rng: &mut Xoshiro256PlusPlus, dim: usize) -> Vec<f32> {
         (0..dim).map(|_| StandardNormal.sample(rng)).collect()
@@ -577,31 +553,29 @@ mod test {
     #[test]
     fn encode_byte_len_and_buffer() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0001);
-        for coding in [F32VectorCoding::RSLM1, F32VectorCoding::RSLM1A] {
-            let coder = coding.coder();
-            for dim in [8, 16, 64, 128, 256, 512, 768, 1024] {
-                let v = unit_normal_vec(&mut rng, dim);
-                let expected_len = dim.div_ceil(8) + Header::LEN;
-                assert_eq!(coder.byte_len(dim), expected_len, "{coding} dim={dim}");
+        let coder = F32VectorCoding::RSLM1A.coder();
+        for dim in [8, 16, 64, 128, 256, 512, 768, 1024] {
+            let v = unit_normal_vec(&mut rng, dim);
+            let expected_len = dim.div_ceil(8) + Header::LEN;
+            assert_eq!(coder.byte_len(dim), expected_len, "dim={dim}");
 
-                let encoded = coder.encode(&v);
-                assert_eq!(encoded.len(), expected_len, "{coding} dim={dim}");
+            let encoded = coder.encode(&v);
+            assert_eq!(encoded.len(), expected_len, "dim={dim}");
 
-                // Determinism.
-                assert_eq!(coder.encode(&v), encoded, "{coding} dim={dim}");
+            // Determinism.
+            assert_eq!(coder.encode(&v), encoded, "dim={dim}");
 
-                // `encode_to` must completely overwrite any pre-existing contents in `out`.
-                let mut dirty = vec![0xffu8; expected_len];
-                coder.encode_to(&v, &mut dirty);
-                assert_eq!(dirty, encoded, "{coding} dim={dim}");
-            }
+            // `encode_to` must completely overwrite any pre-existing contents in `out`.
+            let mut dirty = vec![0xffu8; expected_len];
+            coder.encode_to(&v, &mut dirty);
+            assert_eq!(dirty, encoded, "dim={dim}");
         }
     }
 
     #[test]
     fn encode_header_and_codes() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0002);
-        let coder = Coder1::<0>;
+        let coder = Coder1;
 
         for dim in [64, 128, 256, 512] {
             for trial in 0..32 {
@@ -617,26 +591,24 @@ mod test {
                 );
                 assert_eq!(codes.len(), dim / 4, "dim={dim} trial={trial}");
 
-                // Verify each packed 4-bit code is the MSE-optimal codebook entry for the
-                // evt_max-scaled 4-element block, and compute the reconstructed vector's norm
-                // and cosine similarity with `v`.
-                let scale = evt_max(dim) / max_abs(&v);
+                let input_scale = (dim as f32).sqrt() / hdr.l2_norm;
                 let mut recon_norm_sq = 0.0f64;
-                let mut dot = 0.0f64;
+                let mut v_dot_q = 0.0f64;
+                let mut residual_sq = 0.0f64;
                 for (block_idx, (&code, chunk)) in
                     codes.iter().zip(v.as_chunks::<4>().0).enumerate()
                 {
                     let scaled = [
-                        chunk[0] * scale,
-                        chunk[1] * scale,
-                        chunk[2] * scale,
-                        chunk[3] * scale,
+                        chunk[0] * input_scale,
+                        chunk[1] * input_scale,
+                        chunk[2] * input_scale,
+                        chunk[3] * input_scale,
                     ];
                     let best_mse = (0..16)
                         .map(|k| {
                             (0..4)
                                 .map(|j| {
-                                    let d = scaled[j] - CODEBOOK[j][k];
+                                    let d = scaled[j] - Codebook1::BY_CODE[k][j];
                                     d * d
                                 })
                                 .sum::<f32>()
@@ -645,26 +617,30 @@ mod test {
                         .unwrap();
                     let chosen_mse: f32 = (0..4)
                         .map(|j| {
-                            let d = scaled[j] - CODEBOOK[j][code];
+                            let d = scaled[j] - Codebook1::BY_CODE[code][j];
                             d * d
                         })
                         .sum();
                     assert_abs_diff_eq!(chosen_mse, best_mse, epsilon = 1e-5);
 
                     for j in 0..4 {
-                        let c = CODEBOOK[j][code] as f64;
+                        let c = Codebook1::BY_CODE[code][j] as f64;
                         recon_norm_sq += c * c;
-                        dot += c * chunk[j] as f64;
+                        v_dot_q += c * chunk[j] as f64;
+                        let r = hdr.scale as f64 * c - chunk[j] as f64;
+                        residual_sq += r * r;
                     }
                     assert!(code < 16, "dim={dim} trial={trial} block={block_idx}");
                 }
 
-                // `scale` should rescale the quantized vector back to unit L2 norm.
-                let scaled_norm = hdr.scale as f64 * recon_norm_sq.sqrt();
-                assert_abs_diff_eq!(scaled_norm, 1.0, epsilon = 1e-4);
+                // `scale = ‖v‖² / ⟨v, q⟩`, so `scale * ⟨v, q⟩ == 1.0` for unit vectors.
+                assert_abs_diff_eq!(hdr.scale as f64 * v_dot_q, 1.0, epsilon = 1e-4);
+
+                // `perp_error` must match the L2 norm of the actual residual `scale * q - v`.
+                assert_abs_diff_eq!(hdr.perp_error as f64, residual_sq.sqrt(), epsilon = 1e-4);
 
                 // The quantized direction should align strongly with the original vector.
-                let cos = dot / recon_norm_sq.sqrt();
+                let cos = v_dot_q / recon_norm_sq.sqrt();
                 assert!(
                     cos > 0.65,
                     "dim={dim} trial={trial}: quantized cosine similarity {cos:.4} too low"
@@ -676,64 +652,54 @@ mod test {
     #[test]
     fn encode_header_non_unit_norm() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0009);
+        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 256;
 
-        for coding in [F32VectorCoding::RSLM1, F32VectorCoding::RSLM1A] {
-            let coder = coding.coder();
-            for trial in 0..32 {
-                let mag: f32 = rng.random_range(0.1f32..=10.0);
-                let v: Vec<f32> = unit_normal_vec(&mut rng, DIM)
-                    .into_iter()
-                    .map(|x| x * mag)
-                    .collect();
-                let want_norm = float32::l2_norm(&v);
+        for trial in 0..32 {
+            let mag: f32 = rng.random_range(0.1f32..=10.0);
+            let v: Vec<f32> = unit_normal_vec(&mut rng, DIM)
+                .into_iter()
+                .map(|x| x * mag)
+                .collect();
+            let want_norm = float32::l2_norm(&v);
 
-                let encoded = coder.encode(&v);
-                let (hdr, codes) = unpack_encoded(&encoded);
-                assert_abs_diff_eq!(hdr.l2_norm, want_norm, epsilon = 1e-4 * want_norm);
-                assert!(
-                    hdr.scale.is_finite() && hdr.scale > 0.0,
-                    "{coding} trial={trial}: bad scale={}",
-                    hdr.scale
-                );
+            let encoded = coder.encode(&v);
+            let (hdr, codes) = unpack_encoded(&encoded);
+            assert_abs_diff_eq!(hdr.l2_norm, want_norm, epsilon = 1e-4 * want_norm);
+            assert!(
+                hdr.scale.is_finite() && hdr.scale > 0.0,
+                "trial={trial}: bad scale={}",
+                hdr.scale
+            );
 
-                let mut recon_norm_sq = 0.0f64;
-                let mut v_dot_q = 0.0f64;
-                for (&code, chunk) in codes.iter().zip(v.as_chunks::<4>().0) {
-                    for j in 0..4 {
-                        let c = CODEBOOK[j][code] as f64;
-                        recon_norm_sq += c * c;
-                        v_dot_q += chunk[j] as f64 * c;
-                    }
-                }
-                match coding {
-                    F32VectorCoding::RSLM1 => {
-                        let scaled_norm = hdr.scale as f64 * recon_norm_sq.sqrt();
-                        assert_abs_diff_eq!(
-                            scaled_norm,
-                            want_norm as f64,
-                            epsilon = 1e-4 * want_norm as f64
-                        );
-                    }
-                    F32VectorCoding::RSLM1A => {
-                        let scaled_dot = hdr.scale as f64 * v_dot_q;
-                        let want_norm_sq = (want_norm as f64).powi(2);
-                        assert_abs_diff_eq!(
-                            scaled_dot,
-                            want_norm_sq,
-                            epsilon = 1e-4 * want_norm_sq
-                        );
-                    }
-                    _ => unreachable!(),
+            let mut v_dot_q = 0.0f64;
+            let mut residual_sq = 0.0f64;
+            for (&code, chunk) in codes.iter().zip(v.as_chunks::<4>().0) {
+                for j in 0..4 {
+                    let c = Codebook1::BY_CODE[code][j] as f64;
+                    v_dot_q += chunk[j] as f64 * c;
+                    let r = hdr.scale as f64 * c - chunk[j] as f64;
+                    residual_sq += r * r;
                 }
             }
+            let want_norm_sq = (want_norm as f64).powi(2);
+            assert_abs_diff_eq!(
+                hdr.scale as f64 * v_dot_q,
+                want_norm_sq,
+                epsilon = 1e-4 * want_norm_sq
+            );
+            assert_abs_diff_eq!(
+                hdr.perp_error as f64,
+                residual_sq.sqrt(),
+                epsilon = 1e-4 * want_norm as f64
+            );
         }
     }
 
     #[test]
     fn dot_self_and_opposite_distance() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0004);
-        let coder = F32VectorCoding::RSLM1.coder();
+        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 512;
 
         for trial in 0..128 {
@@ -741,10 +707,10 @@ mod test {
             let neg_v: Vec<f32> = v.iter().map(|&x| -x).collect();
             let encoded = coder.encode(&v);
 
-            let self_dist = F32VectorCoding::RSLM1
+            let self_dist = F32VectorCoding::RSLM1A
                 .query_distance_asymmetric(VectorSimilarity::Dot, v.as_slice())
                 .distance(&encoded);
-            let opp_dist = F32VectorCoding::RSLM1
+            let opp_dist = F32VectorCoding::RSLM1A
                 .query_distance_asymmetric(VectorSimilarity::Dot, neg_v.as_slice())
                 .distance(&encoded);
 
@@ -757,11 +723,11 @@ mod test {
                 "trial={trial}: opp_dist={opp_dist} out of [0, 1]"
             );
             assert!(
-                self_dist < 0.15,
+                self_dist < 0.02,
                 "trial={trial}: self_dist={self_dist} too large"
             );
             assert!(
-                opp_dist > 0.85,
+                opp_dist > 0.98,
                 "trial={trial}: opp_dist={opp_dist} too small"
             );
             assert!(
@@ -774,14 +740,14 @@ mod test {
     #[test]
     fn dot_distance_ordering() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0005);
-        let coder = F32VectorCoding::RSLM1.coder();
+        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 512;
         const RHOS: [f32; 4] = [0.8, 0.3, 0.0, -0.8];
 
         for trial in 0..128 {
             let q_raw = standard_normal_vec(&mut rng, DIM);
             let q = prepare_vector(&q_raw, None, true, None);
-            let qd = F32VectorCoding::RSLM1
+            let qd = F32VectorCoding::RSLM1A
                 .query_distance_asymmetric(VectorSimilarity::Dot, q.as_slice());
 
             let dists: Vec<f64> = RHOS
@@ -817,7 +783,7 @@ mod test {
     #[test]
     fn dot_distance_accuracy_correlated() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0006);
-        let coder = F32VectorCoding::RSLM1.coder();
+        let coder = F32VectorCoding::RSLM1A.coder();
         let exact_fn = VectorSimilarity::Dot.distance_f32();
         const TRIALS: usize = 512;
 
@@ -833,7 +799,7 @@ mod test {
                 let exact = exact_fn.distance_f32(&q, &d);
 
                 let encoded = coder.encode(&d);
-                let est = F32VectorCoding::RSLM1
+                let est = F32VectorCoding::RSLM1A
                     .query_distance_asymmetric(VectorSimilarity::Dot, q.as_slice())
                     .distance(&encoded);
 
@@ -852,15 +818,15 @@ mod test {
             mae /= TRIALS as f64;
             let r = pearson_r(&exacts, &ests);
             assert!(
-                bias.abs() < 0.02,
+                bias.abs() < 0.01,
                 "dim={dim}: bias={bias:.4} too large (mae={mae:.4}, r={r:.4})"
             );
             assert!(
-                mae < 0.07,
+                mae < 0.03,
                 "dim={dim}: mae={mae:.4} too large (bias={bias:.4}, r={r:.4})"
             );
             assert!(
-                r > 0.97,
+                r > 0.99,
                 "dim={dim}: correlation r={r:.4} too low (bias={bias:.4}, mae={mae:.4})"
             );
         }
@@ -869,7 +835,7 @@ mod test {
     #[test]
     fn dot_distance_random_independent_pairs() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0007);
-        let coder = Coder1::<0>;
+        let coder = Coder1;
         let exact_fn = VectorSimilarity::Dot.distance_f32();
         const TRIALS: usize = 128;
 
@@ -903,12 +869,12 @@ mod test {
     #[test]
     fn dot_bulk_distance_matches_single() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0008);
-        let coder = F32VectorCoding::RSLM1.coder();
+        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 256;
 
         let q = unit_normal_vec(&mut rng, DIM);
         let qd =
-            F32VectorCoding::RSLM1.query_distance_asymmetric(VectorSimilarity::Dot, q.as_slice());
+            F32VectorCoding::RSLM1A.query_distance_asymmetric(VectorSimilarity::Dot, q.as_slice());
 
         let docs: Vec<Vec<u8>> = (0..32)
             .map(|_| coder.encode(&unit_normal_vec(&mut rng, DIM)))
@@ -926,75 +892,59 @@ mod test {
     #[test]
     fn euclidean_self_distance() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_000a);
+        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 512;
 
-        for coding in [F32VectorCoding::RSLM1, F32VectorCoding::RSLM1A] {
-            let coder = coding.coder();
-            for trial in 0..64 {
-                let v = standard_normal_vec(&mut rng, DIM);
-                let norm_sq = (float32::l2_norm(&v) as f64).powi(2);
-                let encoded = coder.encode(&v);
-                let dist = coding
-                    .query_distance_asymmetric(VectorSimilarity::Euclidean, v.as_slice())
-                    .distance(&encoded);
+        for trial in 0..64 {
+            let v = standard_normal_vec(&mut rng, DIM);
+            let norm_sq = (float32::l2_norm(&v) as f64).powi(2);
+            let encoded = coder.encode(&v);
+            let dist = F32VectorCoding::RSLM1A
+                .query_distance_asymmetric(VectorSimilarity::Euclidean, v.as_slice())
+                .distance(&encoded);
 
-                assert!(
-                    dist.is_finite(),
-                    "{coding} trial={trial}: non-finite {dist}"
-                );
-                match coding {
-                    // RSLM1A is unbiased: self-distance is centered at 0 (only u8 LUT rounding).
-                    F32VectorCoding::RSLM1A => assert!(
-                        dist.abs() < norm_sq * 0.02,
-                        "{coding} trial={trial}: self dist={dist} too far from 0 (norm_sq={norm_sq})"
-                    ),
-                    // RSLM1 shrinks ⟨v, q̂⟩ by cos(v, q) ≈ 0.81, so ‖v - q̂‖² ≈ 0.38‖v‖².
-                    F32VectorCoding::RSLM1 => assert!(
-                        (0.0..norm_sq * 0.5).contains(&dist),
-                        "{coding} trial={trial}: self dist={dist} out of range (norm_sq={norm_sq})"
-                    ),
-                    _ => unreachable!(),
-                }
-            }
+            assert!(dist.is_finite(), "trial={trial}: non-finite {dist}");
+            assert!(
+                dist.abs() < norm_sq * 0.02,
+                "trial={trial}: self dist={dist} too far from 0 (norm_sq={norm_sq})"
+            );
         }
     }
 
     #[test]
     fn euclidean_distance_ordering() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_000b);
+        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 512;
 
-        for coding in [F32VectorCoding::RSLM1, F32VectorCoding::RSLM1A] {
-            let coder = coding.coder();
-            for trial in 0..128 {
-                let q = standard_normal_vec(&mut rng, DIM);
-                let qd =
-                    coding.query_distance_asymmetric(VectorSimilarity::Euclidean, q.as_slice());
+        for trial in 0..128 {
+            let q = standard_normal_vec(&mut rng, DIM);
+            let qd = F32VectorCoding::RSLM1A
+                .query_distance_asymmetric(VectorSimilarity::Euclidean, q.as_slice());
 
-                // Add increasing levels of Gaussian noise so true squared L2 grows monotonically.
-                let noise_levels = [0.25f32, 0.75, 1.5, 3.0];
-                let dists: Vec<f64> = noise_levels
-                    .iter()
-                    .map(|&sigma| {
-                        let cand: Vec<f32> = q
-                            .iter()
-                            .map(|&x| {
-                                let z: f32 = StandardNormal.sample(&mut rng);
-                                x + sigma * z
-                            })
-                            .collect();
-                        let d = qd.distance(&coder.encode(&cand));
-                        assert!(d.is_finite(), "{coding} trial={trial} sigma={sigma}: {d}");
-                        d
-                    })
-                    .collect();
+            // Add increasing levels of Gaussian noise so true squared L2 grows monotonically.
+            let noise_levels = [0.25f32, 0.75, 1.5, 3.0];
+            let dists: Vec<f64> = noise_levels
+                .iter()
+                .map(|&sigma| {
+                    let cand: Vec<f32> = q
+                        .iter()
+                        .map(|&x| {
+                            let z: f32 = StandardNormal.sample(&mut rng);
+                            x + sigma * z
+                        })
+                        .collect();
+                    let d = qd.distance(&coder.encode(&cand));
+                    assert!(d.is_finite(), "trial={trial} sigma={sigma}: {d}");
+                    d
+                })
+                .collect();
 
-                for w in dists.windows(2) {
-                    assert!(
-                        w[0] < w[1],
-                        "{coding} trial={trial}: expected strictly increasing distances for sigmas {noise_levels:?}, got {dists:?}"
-                    );
-                }
+            for w in dists.windows(2) {
+                assert!(
+                    w[0] < w[1],
+                    "trial={trial}: expected strictly increasing distances for sigmas {noise_levels:?}, got {dists:?}"
+                );
             }
         }
     }
@@ -1002,63 +952,54 @@ mod test {
     #[test]
     fn euclidean_distance_accuracy() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_000c);
+        let coder = F32VectorCoding::RSLM1A.coder();
         let exact_fn = VectorSimilarity::Euclidean.distance_f32();
         const TRIALS: usize = 256;
 
-        for coding in [F32VectorCoding::RSLM1, F32VectorCoding::RSLM1A] {
-            let coder = coding.coder();
-            for dim in [256, 512] {
-                let mut exacts = Vec::with_capacity(TRIALS);
-                let mut ests = Vec::with_capacity(TRIALS);
-                let mut norm_bias = 0.0f64;
-                let mut norm_mae = 0.0f64;
+        for dim in [256, 512] {
+            let mut exacts = Vec::with_capacity(TRIALS);
+            let mut ests = Vec::with_capacity(TRIALS);
+            let mut norm_bias = 0.0f64;
+            let mut norm_mae = 0.0f64;
 
-                for trial in 0..TRIALS {
-                    let rho: f32 = rng.random_range(-1.0f32..=1.0);
-                    let (q_unit, d_unit) = correlated_unit_pair(&mut rng, dim, rho);
-                    let q_mag: f32 = rng.random_range(0.5f32..=3.0);
-                    let d_mag: f32 = rng.random_range(0.5f32..=3.0);
-                    let q: Vec<f32> = q_unit.into_iter().map(|x| x * q_mag).collect();
-                    let d: Vec<f32> = d_unit.into_iter().map(|x| x * d_mag).collect();
+            for trial in 0..TRIALS {
+                let rho: f32 = rng.random_range(-1.0f32..=1.0);
+                let (q_unit, d_unit) = correlated_unit_pair(&mut rng, dim, rho);
+                let q_mag: f32 = rng.random_range(0.5f32..=3.0);
+                let d_mag: f32 = rng.random_range(0.5f32..=3.0);
+                let q: Vec<f32> = q_unit.into_iter().map(|x| x * q_mag).collect();
+                let d: Vec<f32> = d_unit.into_iter().map(|x| x * d_mag).collect();
 
-                    let exact = exact_fn.distance_f32(&q, &d);
-                    let encoded = coder.encode(&d);
-                    let est = coding
-                        .query_distance_asymmetric(VectorSimilarity::Euclidean, q.as_slice())
-                        .distance(&encoded);
-                    assert!(
-                        est.is_finite(),
-                        "{coding} dim={dim} trial={trial}: non-finite {est}"
-                    );
+                let exact = exact_fn.distance_f32(&q, &d);
+                let encoded = coder.encode(&d);
+                let est = F32VectorCoding::RSLM1A
+                    .query_distance_asymmetric(VectorSimilarity::Euclidean, q.as_slice())
+                    .distance(&encoded);
+                assert!(est.is_finite(), "dim={dim} trial={trial}: non-finite {est}");
 
-                    // Normalize error by 2‖q‖‖d‖ so errors are comparable across magnitudes.
-                    let scale = 2.0 * q_mag as f64 * d_mag as f64;
-                    norm_bias += (est - exact) / scale;
-                    norm_mae += ((est - exact) / scale).abs();
-                    exacts.push(exact);
-                    ests.push(est);
-                }
-
-                norm_bias /= TRIALS as f64;
-                norm_mae /= TRIALS as f64;
-                let r = pearson_r(&exacts, &ests);
-                assert!(
-                    norm_bias.abs() < 0.04,
-                    "{coding} dim={dim}: norm_bias={norm_bias:.4} too large (mae={norm_mae:.4}, r={r:.4})"
-                );
-                let max_mae = match coding {
-                    F32VectorCoding::RSLM1A => 0.05,
-                    _ => 0.14,
-                };
-                assert!(
-                    norm_mae < max_mae,
-                    "{coding} dim={dim}: norm_mae={norm_mae:.4} >= {max_mae} (bias={norm_bias:.4}, r={r:.4})"
-                );
-                assert!(
-                    r > 0.97,
-                    "{coding} dim={dim}: correlation r={r:.4} too low (bias={norm_bias:.4}, mae={norm_mae:.4})"
-                );
+                // Normalize error by 2‖q‖‖d‖ so errors are comparable across magnitudes.
+                let scale = 2.0 * q_mag as f64 * d_mag as f64;
+                norm_bias += (est - exact) / scale;
+                norm_mae += ((est - exact) / scale).abs();
+                exacts.push(exact);
+                ests.push(est);
             }
+
+            norm_bias /= TRIALS as f64;
+            norm_mae /= TRIALS as f64;
+            let r = pearson_r(&exacts, &ests);
+            assert!(
+                norm_bias.abs() < 0.02,
+                "dim={dim}: norm_bias={norm_bias:.4} too large (mae={norm_mae:.4}, r={r:.4})"
+            );
+            assert!(
+                norm_mae < 0.05,
+                "dim={dim}: norm_mae={norm_mae:.4} too large (bias={norm_bias:.4}, r={r:.4})"
+            );
+            assert!(
+                r > 0.98,
+                "dim={dim}: correlation r={r:.4} too low (bias={norm_bias:.4}, mae={norm_mae:.4})"
+            );
         }
     }
 
@@ -1091,6 +1032,7 @@ mod test {
     #[test]
     fn centered_dot_distance() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_000e);
+        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 512;
         const TRIALS: usize = 128;
 
@@ -1098,48 +1040,41 @@ mod test {
         let mean_dir = unit_normal_vec(&mut rng, DIM);
         let center: Vec<f32> = mean_dir.iter().map(|&x| x * 0.5).collect();
         let exact_fn = VectorSimilarity::Dot.distance_f32();
+        let mut mae = 0.0f64;
 
-        let pairs: Vec<(Vec<f32>, Vec<f32>)> = (0..TRIALS)
-            .map(|_| {
-                let mut gen_vec = || {
-                    let noise = unit_normal_vec(&mut rng, DIM);
-                    let v: Vec<f32> = mean_dir.iter().zip(&noise).map(|(m, n)| m + n).collect();
-                    prepare_vector(v, None, true, None)
-                };
-                (gen_vec(), gen_vec())
-            })
-            .collect();
+        for trial in 0..TRIALS {
+            let mut gen_vec = || {
+                let noise = unit_normal_vec(&mut rng, DIM);
+                let v: Vec<f32> = mean_dir.iter().zip(&noise).map(|(m, n)| m + n).collect();
+                prepare_vector(v, None, true, None)
+            };
+            let (q, d) = (gen_vec(), gen_vec());
+            let expected = exact_fn.distance_f32(&q, &d);
+            let q_centered = prepare_vector(&q, None, false, Some(&center));
+            let d_centered = prepare_vector(&d, None, false, Some(&center));
 
-        for coding in [F32VectorCoding::RSLM1, F32VectorCoding::RSLM1A] {
-            let coder = coding.coder();
-            let mut mae = 0.0f64;
-            for (trial, (q, d)) in pairs.iter().enumerate() {
-                let expected = exact_fn.distance_f32(q, d);
-                let q_centered = prepare_vector(q, None, false, Some(&center));
-                let d_centered = prepare_vector(d, None, false, Some(&center));
-
-                let est = coding
-                    .query_distance_asymmetric(VectorSimilarity::Dot, q_centered.as_slice())
-                    .distance(&coder.encode(&d_centered));
-                assert!(
-                    est.is_finite() && (0.0..=1.0).contains(&est),
-                    "{coding} trial={trial}: centered dot est={est} out of [0, 1]"
-                );
-                let err = (est - expected).abs();
-                assert!(
-                    err < 0.08,
-                    "{coding} trial={trial}: est={est:.4} expected={expected:.4} err={err:.4}"
-                );
-                mae += err;
-            }
-            mae /= TRIALS as f64;
-            assert!(mae < 0.025, "{coding}: centered dot mae={mae:.4} too large");
+            let est = F32VectorCoding::RSLM1A
+                .query_distance_asymmetric(VectorSimilarity::Dot, q_centered.as_slice())
+                .distance(&coder.encode(&d_centered));
+            assert!(
+                est.is_finite() && (0.0..=1.0).contains(&est),
+                "trial={trial}: centered dot est={est} out of [0, 1]"
+            );
+            let err = (est - expected).abs();
+            assert!(
+                err < 0.08,
+                "trial={trial}: est={est:.4} expected={expected:.4} err={err:.4}"
+            );
+            mae += err;
         }
+        mae /= TRIALS as f64;
+        assert!(mae < 0.025, "centered dot mae={mae:.4} too large");
     }
 
     #[test]
     fn centered_euclidean_distance() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_000f);
+        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 512;
         const TRIALS: usize = 64;
 
@@ -1148,45 +1083,127 @@ mod test {
             .map(|x| x * 2.0)
             .collect();
         let exact_fn = VectorSimilarity::Euclidean.distance_f32();
+        let mut exacts = Vec::with_capacity(TRIALS);
+        let mut ests = Vec::with_capacity(TRIALS);
 
-        for coding in [F32VectorCoding::RSLM1, F32VectorCoding::RSLM1A] {
-            let coder = coding.coder();
-            let mut exacts = Vec::with_capacity(TRIALS);
-            let mut ests = Vec::with_capacity(TRIALS);
-            for trial in 0..TRIALS {
-                let q: Vec<f32> = center
-                    .iter()
-                    .map(|&c| {
-                        let z: f32 = StandardNormal.sample(&mut rng);
-                        c + z
-                    })
-                    .collect();
-                let d: Vec<f32> = center
-                    .iter()
-                    .map(|&c| {
-                        let z: f32 = StandardNormal.sample(&mut rng);
-                        c + z
-                    })
-                    .collect();
-                let exact = exact_fn.distance_f32(&q, &d);
+        for trial in 0..TRIALS {
+            let q: Vec<f32> = center
+                .iter()
+                .map(|&c| {
+                    let z: f32 = StandardNormal.sample(&mut rng);
+                    c + z
+                })
+                .collect();
+            let d: Vec<f32> = center
+                .iter()
+                .map(|&c| {
+                    let z: f32 = StandardNormal.sample(&mut rng);
+                    c + z
+                })
+                .collect();
+            let exact = exact_fn.distance_f32(&q, &d);
 
-                let q_centered = prepare_vector(&q, None, false, Some(&center));
-                let d_centered = prepare_vector(&d, None, false, Some(&center));
-                let est = coding
-                    .query_distance_asymmetric(VectorSimilarity::Euclidean, q_centered.as_slice())
-                    .distance(&coder.encode(&d_centered));
+            let q_centered = prepare_vector(&q, None, false, Some(&center));
+            let d_centered = prepare_vector(&d, None, false, Some(&center));
+            let est = F32VectorCoding::RSLM1A
+                .query_distance_asymmetric(VectorSimilarity::Euclidean, q_centered.as_slice())
+                .distance(&coder.encode(&d_centered));
 
-                assert!(
-                    est.is_finite(),
-                    "{coding} trial={trial}: non-finite centered euclidean {est}"
-                );
-                exacts.push(exact);
-                ests.push(est);
-            }
-            let r = pearson_r(&exacts, &ests);
             assert!(
-                r > 0.85,
-                "{coding}: centered euclidean correlation r={r:.4} too low"
+                est.is_finite(),
+                "trial={trial}: non-finite centered euclidean {est}"
+            );
+            exacts.push(exact);
+            ests.push(est);
+        }
+        let r = pearson_r(&exacts, &ests);
+        assert!(r > 0.85, "centered euclidean correlation r={r:.4} too low");
+    }
+
+    /// Statistical error bounds returned by `estimated_distance` should correspond to Z = 1.0
+    /// (~68% at 1σ, ~95% at 1.96σ, >98% at 3σ) for both `RSLM1A` and `RSLM2A` across both
+    /// similarity functions, with `RSLM2A` producing strictly tighter bounds than `RSLM1A`.
+    #[test]
+    fn estimated_distance_error_bounds() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0010);
+        const DIM: usize = 512;
+        const TRIALS: usize = 1024;
+
+        for sim in VectorSimilarity::all() {
+            let exact_fn = sim.distance_f32();
+            let mut mean_err_bound = [0.0f64; 2];
+
+            for (idx, coding) in [F32VectorCoding::RSLM1A, F32VectorCoding::RSLM2A]
+                .into_iter()
+                .enumerate()
+            {
+                let coder = coding.coder();
+                let mut z1 = 0usize;
+                let mut z2 = 0usize;
+                let mut z3 = 0usize;
+                let mut err_sum = 0.0f64;
+
+                for trial in 0..TRIALS {
+                    let (q, d) = if sim.angular() {
+                        (
+                            unit_normal_vec(&mut rng, DIM),
+                            unit_normal_vec(&mut rng, DIM),
+                        )
+                    } else {
+                        (
+                            standard_normal_vec(&mut rng, DIM),
+                            standard_normal_vec(&mut rng, DIM),
+                        )
+                    };
+                    let exact = exact_fn.distance_f32(&q, &d);
+                    let encoded = coder.encode(&d);
+                    let qd = coding.query_distance_asymmetric(sim, q.as_slice());
+
+                    let dist = qd.distance(&encoded);
+                    let est = qd.estimated_distance(&encoded);
+                    assert_eq!(est.distance, dist, "{coding} {sim:?} trial={trial}");
+                    assert!(
+                        est.error.is_finite() && est.error > 0.0,
+                        "{coding} {sim:?} trial={trial}: bad error bound {}",
+                        est.error
+                    );
+
+                    let abs_err = (exact - est.distance).abs();
+                    if abs_err <= est.error {
+                        z1 += 1;
+                    }
+                    if abs_err <= 1.96 * est.error {
+                        z2 += 1;
+                    }
+                    if abs_err <= 3.0 * est.error {
+                        z3 += 1;
+                    }
+                    err_sum += est.error;
+                }
+
+                let cov1 = z1 as f64 / TRIALS as f64;
+                let cov2 = z2 as f64 / TRIALS as f64;
+                let cov3 = z3 as f64 / TRIALS as f64;
+                assert!(
+                    (0.60..=0.76).contains(&cov1),
+                    "{coding} {sim:?}: Z=1.00 coverage {cov1:.4} out of expected range"
+                );
+                assert!(
+                    (0.91..=0.98).contains(&cov2),
+                    "{coding} {sim:?}: Z=1.96 coverage {cov2:.4} out of expected range"
+                );
+                assert!(
+                    cov3 > 0.985,
+                    "{coding} {sim:?}: Z=3.00 coverage {cov3:.4} too low"
+                );
+                mean_err_bound[idx] = err_sum / TRIALS as f64;
+            }
+
+            assert!(
+                mean_err_bound[1] < mean_err_bound[0] * 0.6,
+                "{sim:?}: expected RSLM2A error bound ({:.5}) << RSLM1A ({:.5})",
+                mean_err_bound[1],
+                mean_err_bound[0]
             );
         }
     }
@@ -1236,6 +1253,7 @@ mod test {
                     let input_scale = (dim as f32).sqrt() / hdr.l2_norm;
                     let mut recon_norm_sq = 0.0f64;
                     let mut v_dot_q = 0.0f64;
+                    let mut residual_sq = 0.0f64;
                     for (block_idx, (&code, chunk)) in
                         codes.iter().zip(v.as_chunks::<2>().0).enumerate()
                     {
@@ -1263,12 +1281,17 @@ mod test {
                             let c = Codebook2::BY_CODE[code][j] as f64;
                             recon_norm_sq += c * c;
                             v_dot_q += chunk[j] as f64 * c;
+                            let r = hdr.scale as f64 * c - chunk[j] as f64;
+                            residual_sq += r * r;
                         }
                         assert!(code < 16, "dim={dim} trial={trial} block={block_idx}");
                     }
 
                     // `scale = ‖v‖² / ⟨v, q⟩`, so `scale * ⟨v, q⟩ == 1.0` for unit vectors.
                     assert_abs_diff_eq!(hdr.scale as f64 * v_dot_q, 1.0, epsilon = 1e-4);
+
+                    // `perp_error` must match the L2 norm of the actual residual `scale * q - v`.
+                    assert_abs_diff_eq!(hdr.perp_error as f64, residual_sq.sqrt(), epsilon = 1e-4);
 
                     // 2-bit 2D VQ should achieve substantially higher cosine alignment than 1-bit.
                     let cos = v_dot_q / recon_norm_sq.sqrt();
@@ -1304,9 +1327,13 @@ mod test {
                 );
 
                 let mut v_dot_q = 0.0f64;
+                let mut residual_sq = 0.0f64;
                 for (&code, chunk) in codes.iter().zip(v.as_chunks::<2>().0) {
                     for j in 0..2 {
-                        v_dot_q += chunk[j] as f64 * Codebook2::BY_CODE[code][j] as f64;
+                        let c = Codebook2::BY_CODE[code][j] as f64;
+                        v_dot_q += chunk[j] as f64 * c;
+                        let r = hdr.scale as f64 * c - chunk[j] as f64;
+                        residual_sq += r * r;
                     }
                 }
                 let want_norm_sq = (want_norm as f64).powi(2);
@@ -1314,6 +1341,11 @@ mod test {
                     hdr.scale as f64 * v_dot_q,
                     want_norm_sq,
                     epsilon = 1e-4 * want_norm_sq
+                );
+                assert_abs_diff_eq!(
+                    hdr.perp_error as f64,
+                    residual_sq.sqrt(),
+                    epsilon = 1e-4 * want_norm as f64
                 );
             }
         }

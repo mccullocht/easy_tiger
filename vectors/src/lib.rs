@@ -1020,6 +1020,9 @@ mod nonfinite_input_test {
             F32VectorCoding::TLVQ8,
             F32VectorCoding::RaBitQ,
             F32VectorCoding::QuIVer,
+            F32VectorCoding::RSLM1A,
+            F32VectorCoding::RSLM2A,
+            F32VectorCoding::RSLM4A,
         ] {
             assert_panics(&format!("{coding} encode"), || coding.coder().encode(&bad));
             assert_panics(&format!("{coding} query_distance_asymmetric"), || {

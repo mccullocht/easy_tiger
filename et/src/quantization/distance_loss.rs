@@ -157,20 +157,25 @@ pub fn distance_loss(
         .reduce(DistanceLossStats::default, |a, b| a + b);
     pb.finish();
 
+    let mean_z = if stats.z_count > 0 {
+        stats.error_z_sum / stats.z_count as f64
+    } else {
+        0.0
+    };
     println!(
         "Vectors: {} mean abs error: {:.6} mean square error: {:.6} mean Z score {:.6}",
         stats.count,
         stats.error_sum / stats.count as f64,
         stats.error_sq_sum / stats.count as f64,
-        stats.error_z_sum / stats.count as f64,
+        mean_z,
     );
-    if stats.error_z_sum > 0.0 {
+    if stats.z_count > 0 {
         for (&z, s) in Z_SCORES.iter().zip(stats.zstats.iter()) {
             println!(
                 "Z={z:.2} in range {:5.2}% over estimate {:5.2}% under estimate {:5.2}%",
-                (s.in_range as f64 / stats.count as f64) * 100.0,
-                (s.over as f64 / stats.count as f64) * 100.0,
-                (s.under as f64 / stats.count as f64) * 100.0,
+                (s.in_range as f64 / stats.z_count as f64) * 100.0,
+                (s.over as f64 / stats.z_count as f64) * 100.0,
+                (s.under as f64 / stats.z_count as f64) * 100.0,
             );
         }
     }
@@ -180,6 +185,7 @@ pub fn distance_loss(
 #[derive(Debug, Clone)]
 struct DistanceLossStats {
     count: usize,
+    z_count: usize,
     error_sum: f64,
     error_sq_sum: f64,
     error_z_sum: f64,
@@ -193,6 +199,7 @@ impl DistanceLossStats {
         self.error_sum += diff.abs();
         self.error_sq_sum += diff.powi(2);
         if estimate.error > 0.0 {
+            self.z_count += 1;
             self.error_z_sum += diff.abs() / estimate.error;
             for (s, &z) in self.zstats.iter_mut().zip(Z_SCORES.iter()) {
                 s.add_sample(actual, estimate, z);
@@ -205,6 +212,7 @@ impl Default for DistanceLossStats {
     fn default() -> Self {
         Self {
             count: 0,
+            z_count: 0,
             error_sum: 0.0,
             error_sq_sum: 0.0,
             error_z_sum: 0.0,
@@ -219,6 +227,7 @@ impl Add<DistanceLossStats> for DistanceLossStats {
     fn add(self, rhs: DistanceLossStats) -> Self::Output {
         Self {
             count: self.count + rhs.count,
+            z_count: self.z_count + rhs.z_count,
             error_sum: self.error_sum + rhs.error_sum,
             error_sq_sum: self.error_sq_sum + rhs.error_sq_sum,
             error_z_sum: self.error_z_sum + rhs.error_z_sum,

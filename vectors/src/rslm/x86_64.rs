@@ -26,9 +26,9 @@ pub mod avx512 {
     ) -> i32 {
         let (doc_head, doc_tail) = doc.as_chunks::<64>();
         let (q_head, q_tail) = query_i8.as_chunks::<128>();
+        assert_eq!(doc_head.len(), q_head.len());
 
-        let head_blocks = doc_head.len().min(q_head.len());
-        let head_ip = if head_blocks > 0 {
+        let head_ip = if !doc_head.is_empty() {
             let raw = unsafe {
                 let cb_i8 =
                     _mm512_broadcast_i32x4(_mm_loadu_si128(codebook.as_ptr() as *const __m128i));
@@ -52,16 +52,7 @@ pub mod avx512 {
                 }
                 _mm512_reduce_add_epi32(_mm512_add_epi32(acc0, acc1))
             };
-            let q_sum = if head_blocks == q_head.len() {
-                query_head_sum
-            } else {
-                q_head[..head_blocks]
-                    .iter()
-                    .flatten()
-                    .map(|&x| x as i32)
-                    .sum()
-            };
-            raw.wrapping_sub(q_sum.wrapping_mul(128))
+            raw.wrapping_sub(query_head_sum.wrapping_mul(128))
         } else {
             0
         };

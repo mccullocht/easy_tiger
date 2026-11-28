@@ -11,6 +11,7 @@ pub mod neon {
     pub unsafe fn inner_product4(codebook: &[i8; 16], query_i8: &[i8], doc: &[u8]) -> i32 {
         let (doc_head, doc_tail) = doc.as_chunks::<16>();
         let (q_head, q_tail) = query_i8.as_chunks::<32>();
+        assert_eq!(doc_head.len(), q_head.len());
 
         let mut acc0 = vdupq_n_s32(0);
         let mut acc1 = vdupq_n_s32(0);

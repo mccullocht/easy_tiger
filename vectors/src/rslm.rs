@@ -80,7 +80,7 @@ fn header_from_encode(norm: f32, v_dot_q: f32, enc_norm_sq: f32) -> Header {
 struct LutQueryDistance {
     similarity: VectorSimilarity,
     lut: Vec<[u8; 16]>,
-    l2_norm_sq: f32,
+    l2_norm_sq: f64,
     error_mult: f32,
     delta: f32,
     bias: f32,
@@ -94,8 +94,9 @@ impl LutQueryDistance {
         lo: f32,
         hi: f32,
     ) -> Self {
+        assert_eq!(raw_lut.len() % 2, 0);
         let query_norm = float32::l2_norm(query);
-        let l2_norm_sq = query_norm * query_norm;
+        let l2_norm_sq = (query_norm as f64).powi(2);
         let error_mult = match similarity {
             VectorSimilarity::Dot => 0.5,
             VectorSimilarity::Euclidean => 2.0,
@@ -139,7 +140,7 @@ impl LutQueryDistance {
         let dot = self.delta.mul_add(sum as f32, self.bias) as f64 * hdr.scale as f64;
         // Compute squared l2 distance even for angular similarity: centering is a shared
         // translation that cancels in l2 distance, and for unit vectors ‖q - d‖² = 2 - 2⟨q, d⟩.
-        let l2_dist = self.l2_norm_sq as f64 + (hdr.l2_norm as f64).powi(2) - 2.0 * dot;
+        let l2_dist = self.l2_norm_sq + (hdr.l2_norm as f64).powi(2) - 2.0 * dot;
         let d = match self.similarity {
             VectorSimilarity::Euclidean => l2_dist,
             VectorSimilarity::Dot => (0.25 * l2_dist).clamp(0.0, 1.0),
@@ -242,7 +243,16 @@ pub struct Coder1;
 
 impl F32VectorCoder for Coder1 {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
+        assert_eq!(
+            vector.len() % 8,
+            0,
+            "RSLM1A requires dimensions to be a multiple of 8, got {}",
+            vector.len()
+        );
+        assert!(out.len() >= self.byte_len(vector.len()));
+        crate::assert_finite_vector(vector);
         let norm = l2_norm(vector);
+        assert!(norm.is_finite(), "vector magnitude is not finite");
         let input_scale = if norm > 0.0 {
             (vector.len() as f32).sqrt() / norm
         } else {
@@ -276,6 +286,7 @@ impl F32VectorCoder for Coder1 {
     }
 
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]) {
+        assert!(out.len() >= self.dimensions(encoded.len()));
         let (hdr, encoded) = Header::decode(encoded);
         let chunks = out.as_chunks_mut::<8>().0;
         let n = encoded.len().min(chunks.len());
@@ -308,6 +319,13 @@ pub struct QueryDistance1(LutQueryDistance);
 
 impl QueryDistance1 {
     pub fn new(similarity: VectorSimilarity, query: Cow<'_, [f32]>) -> Self {
+        assert_eq!(
+            query.len() % 8,
+            0,
+            "RSLM1A requires dimensions to be a multiple of 8, got {}",
+            query.len()
+        );
+        crate::assert_finite_vector(query.as_ref());
         let mut lo = f32::INFINITY;
         let mut hi = f32::NEG_INFINITY;
         let raw_lut: Vec<[f32; 16]> = query
@@ -414,7 +432,16 @@ pub struct Coder2;
 
 impl F32VectorCoder for Coder2 {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
+        assert_eq!(
+            vector.len() % 4,
+            0,
+            "RSLM2A requires dimensions to be a multiple of 4, got {}",
+            vector.len()
+        );
+        assert!(out.len() >= self.byte_len(vector.len()));
+        crate::assert_finite_vector(vector);
         let norm = l2_norm(vector);
+        assert!(norm.is_finite(), "vector magnitude is not finite");
         let input_scale = if norm > 0.0 {
             (vector.len() as f32).sqrt() / norm
         } else {
@@ -448,6 +475,7 @@ impl F32VectorCoder for Coder2 {
     }
 
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]) {
+        assert!(out.len() >= self.dimensions(encoded.len()));
         let (hdr, encoded) = Header::decode(encoded);
         let chunks = out.as_chunks_mut::<4>().0;
         let n = encoded.len().min(chunks.len());
@@ -480,6 +508,13 @@ pub struct QueryDistance2(LutQueryDistance);
 
 impl QueryDistance2 {
     pub fn new(similarity: VectorSimilarity, query: Cow<'_, [f32]>) -> Self {
+        assert_eq!(
+            query.len() % 4,
+            0,
+            "RSLM2A requires dimensions to be a multiple of 4, got {}",
+            query.len()
+        );
+        crate::assert_finite_vector(query.as_ref());
         let mut lo = f32::INFINITY;
         let mut hi = f32::NEG_INFINITY;
         let raw_lut: Vec<[f32; 16]> = query
@@ -555,7 +590,16 @@ pub struct Coder4;
 
 impl F32VectorCoder for Coder4 {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
+        assert_eq!(
+            vector.len() % 2,
+            0,
+            "RSLM4A requires dimensions to be a multiple of 2, got {}",
+            vector.len()
+        );
+        assert!(out.len() >= self.byte_len(vector.len()));
+        crate::assert_finite_vector(vector);
         let norm = l2_norm(vector);
+        assert!(norm.is_finite(), "vector magnitude is not finite");
         let input_scale = if norm > 0.0 {
             (vector.len() as f32).sqrt() / norm
         } else {
@@ -582,6 +626,7 @@ impl F32VectorCoder for Coder4 {
     }
 
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]) {
+        assert!(out.len() >= self.dimensions(encoded.len()));
         let (hdr, encoded) = Header::decode(encoded);
         let chunks = out.as_chunks_mut::<2>().0;
         let n = encoded.len().min(chunks.len());
@@ -683,7 +728,7 @@ pub struct QueryDistance4 {
     /// Sum of `query_i8` elements in the full SIMD head blocks (used by AVX-512 `vpdpbusd`
     /// bias correction).
     query_head_sum: i32,
-    l2_norm_sq: f32,
+    l2_norm_sq: f64,
     error_mult: f32,
     dot_scale: f32,
 }
@@ -695,8 +740,15 @@ impl QueryDistance4 {
 
     fn with_kernel(kernel: Kernel4, similarity: VectorSimilarity, query: Cow<'_, [f32]>) -> Self {
         let q = query.as_ref();
+        assert_eq!(
+            q.len() % 2,
+            0,
+            "RSLM4A requires dimensions to be a multiple of 2, got {}",
+            q.len()
+        );
+        crate::assert_finite_vector(q);
         let query_norm = float32::l2_norm(q);
-        let l2_norm_sq = query_norm * query_norm;
+        let l2_norm_sq = (query_norm as f64).powi(2);
         let error_mult = match similarity {
             VectorSimilarity::Dot => 0.5,
             VectorSimilarity::Euclidean => 2.0,
@@ -748,7 +800,7 @@ impl QueryDistance4 {
             .kernel
             .inner_product(&self.query_i8, self.query_head_sum, v);
         let dot = ip as f64 * self.dot_scale as f64 * hdr.scale as f64;
-        let l2_dist = self.l2_norm_sq as f64 + (hdr.l2_norm as f64).powi(2) - 2.0 * dot;
+        let l2_dist = self.l2_norm_sq + (hdr.l2_norm as f64).powi(2) - 2.0 * dot;
         let d = match self.similarity {
             VectorSimilarity::Euclidean => l2_dist,
             VectorSimilarity::Dot => (0.25 * l2_dist).clamp(0.0, 1.0),
@@ -2627,5 +2679,66 @@ mod test {
             mean_mse[2] < mean_mse[1] && mean_mse[1] < mean_mse[0],
             "expected RSLM4A < RSLM2A < RSLM1A decode MSE, got {mean_mse:?}"
         );
+    }
+
+    #[test]
+    fn asserts_reject_invalid_inputs() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let assert_panics = |label: &str, f: Box<dyn FnOnce()>| {
+            assert!(
+                catch_unwind(AssertUnwindSafe(f)).is_err(),
+                "{label} did not panic"
+            );
+        };
+
+        for (coding, align) in [
+            (F32VectorCoding::RSLM1A, 8usize),
+            (F32VectorCoding::RSLM2A, 4),
+            (F32VectorCoding::RSLM4A, 2),
+        ] {
+            let bad_dim = vec![1.0f32; align + 1];
+            assert_panics(
+                &format!("{coding} encode bad dim"),
+                Box::new(move || {
+                    let _ = coding.coder().encode(&bad_dim);
+                }),
+            );
+
+            let bad_dim_q = vec![1.0f32; align + 1];
+            assert_panics(
+                &format!("{coding} query bad dim"),
+                Box::new(move || {
+                    let _ = coding.query_distance_asymmetric(VectorSimilarity::Dot, bad_dim_q);
+                }),
+            );
+
+            let valid = vec![1.0f32; align * 2];
+            let short_len = coding.coder().byte_len(valid.len()) - 1;
+            assert_panics(
+                &format!("{coding} encode_to short out"),
+                Box::new(move || {
+                    let mut out = vec![0u8; short_len];
+                    coding.coder().encode_to(&valid, &mut out);
+                }),
+            );
+
+            let overflow = vec![1e20f32; align * 2];
+            assert_panics(
+                &format!("{coding} encode norm overflow"),
+                Box::new(move || {
+                    let _ = coding.coder().encode(&overflow);
+                }),
+            );
+
+            let encoded = coding.coder().encode(&vec![1.0f32; align * 2]);
+            assert_panics(
+                &format!("{coding} decode_to short out"),
+                Box::new(move || {
+                    let mut out = vec![0.0f32; align * 2 - 1];
+                    coding.coder().decode_to(&encoded, &mut out);
+                }),
+            );
+        }
     }
 }

@@ -14,6 +14,7 @@ serde = { workspace = true }
 approx = { workspace = true }
 criterion = { workspace = true }
 rand = { workspace = true }
+rand_distr = { workspace = true }
 rand_xoshiro = { workspace = true }
 
 [[bench]]

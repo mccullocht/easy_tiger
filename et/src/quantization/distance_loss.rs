@@ -3,7 +3,6 @@ use std::{io, ops::Add, path::PathBuf};
 use clap::Args;
 use easy_tiger::input::{DerefVectorStore, VectorStore};
 use half::slice::HalfFloatSliceExt;
-use indicatif::ParallelProgressIterator;
 use memmap2::Mmap;
 use rayon::prelude::*;
 use smallvec::smallvec;
@@ -12,6 +11,10 @@ use vectors::{EstimatedDistance, F32VectorCoding, VectorSimilarity, f16};
 use crate::ui::progress_bar;
 
 const Z_SCORES: &[f64] = &[1.00, 1.96, 3.00];
+
+/// Number of docs scored per query scorer visit so each query's lookup tables / state stays hot
+/// in L1 cache rather than streaming from DRAM on every doc.
+const DOC_TILE_SIZE: usize = 64;
 
 #[derive(Args)]
 pub struct DistanceLossArgs {
@@ -96,41 +99,85 @@ pub fn distance_loss(
         })
         .collect::<Vec<_>>();
 
-    let stats = (0..vectors.len())
-        .into_par_iter()
-        .progress_with(progress_bar(vectors.len(), "scoring"))
-        .map(|d| {
-            let doc_f32 = vectors[d].to_f32_vec();
-            let doc_q = coder.encode(&vectors::prepare_vector(
-                &doc_f32,
-                rotator.as_ref(),
-                false,
-                center.as_deref(),
-            ));
-            let mut stats = DistanceLossStats::default();
-            for (f32_dist, qdist) in query_scorers.iter() {
-                let actual = f32_dist.as_ref().distance(bytemuck::cast_slice(&doc_f32));
-                let estimate = qdist.as_ref().estimated_distance(&doc_q);
-                stats.add_sample(actual, estimate);
-            }
-            stats
-        })
-        .reduce(|| DistanceLossStats::default(), |a, b| a + b);
+    struct TileScratch {
+        f32_docs: Vec<f32>,
+        prepared: Vec<f32>,
+        encoded_docs: Vec<u8>,
+        actuals: Vec<f64>,
+    }
 
+    let dims = vectors.elem_stride();
+    let encoded_len = coder.byte_len(dims);
+    let tile_count = vectors.len().div_ceil(DOC_TILE_SIZE);
+    let pb = progress_bar(vectors.len(), "scoring");
+    let stats = (0..tile_count)
+        .into_par_iter()
+        .map_init(
+            || TileScratch {
+                f32_docs: vec![0.0; DOC_TILE_SIZE * dims],
+                prepared: vec![0.0; dims],
+                encoded_docs: vec![0; DOC_TILE_SIZE * encoded_len],
+                actuals: vec![0.0; DOC_TILE_SIZE],
+            },
+            |scratch, tile| {
+                let start = tile * DOC_TILE_SIZE;
+                let len = (vectors.len() - start).min(DOC_TILE_SIZE);
+                for (i, d) in (start..start + len).enumerate() {
+                    let doc_f32 = &mut scratch.f32_docs[i * dims..(i + 1) * dims];
+                    vectors[d].convert_to_f32_slice(doc_f32);
+                    scratch.prepared.copy_from_slice(doc_f32);
+                    vectors::prepare_vector_in_place(
+                        &mut scratch.prepared,
+                        rotator.as_ref(),
+                        false,
+                        center.as_deref(),
+                    );
+                    coder.encode_to(
+                        &scratch.prepared,
+                        &mut scratch.encoded_docs[i * encoded_len..(i + 1) * encoded_len],
+                    );
+                }
+
+                let mut stats = DistanceLossStats::default();
+                for (f32_dist, qdist) in query_scorers.iter() {
+                    for (i, actual) in scratch.actuals[..len].iter_mut().enumerate() {
+                        let doc_f32 = &scratch.f32_docs[i * dims..(i + 1) * dims];
+                        *actual = f32_dist.as_ref().distance(bytemuck::cast_slice(doc_f32));
+                    }
+                    for (i, &actual) in scratch.actuals[..len].iter().enumerate() {
+                        let doc_q = &scratch.encoded_docs[i * encoded_len..(i + 1) * encoded_len];
+                        let estimate = qdist.as_ref().estimated_distance(doc_q);
+                        stats.add_sample(actual, estimate);
+                    }
+                }
+                pb.inc(len as u64);
+                stats
+            },
+        )
+        .reduce(DistanceLossStats::default, |a, b| a + b);
+    pb.finish();
+
+    let mean_z = if stats.z_count > 0 {
+        stats.error_z_sum / stats.z_count as f64
+    } else {
+        0.0
+    };
     println!(
         "Vectors: {} mean abs error: {:.6} mean square error: {:.6} mean Z score {:.6}",
         stats.count,
         stats.error_sum / stats.count as f64,
         stats.error_sq_sum / stats.count as f64,
-        stats.error_z_sum / stats.count as f64,
+        mean_z,
     );
-    for (&z, s) in Z_SCORES.iter().zip(stats.zstats.iter()) {
-        println!(
-            "Z={z:.2} in range {:5.2}% over estimate {:5.2}% under estimate {:5.2}%",
-            (s.in_range as f64 / stats.count as f64) * 100.0,
-            (s.over as f64 / stats.count as f64) * 100.0,
-            (s.under as f64 / stats.count as f64) * 100.0,
-        );
+    if stats.z_count > 0 {
+        for (&z, s) in Z_SCORES.iter().zip(stats.zstats.iter()) {
+            println!(
+                "Z={z:.2} in range {:5.2}% over estimate {:5.2}% under estimate {:5.2}%",
+                (s.in_range as f64 / stats.z_count as f64) * 100.0,
+                (s.over as f64 / stats.z_count as f64) * 100.0,
+                (s.under as f64 / stats.z_count as f64) * 100.0,
+            );
+        }
     }
     Ok(())
 }
@@ -138,6 +185,7 @@ pub fn distance_loss(
 #[derive(Debug, Clone)]
 struct DistanceLossStats {
     count: usize,
+    z_count: usize,
     error_sum: f64,
     error_sq_sum: f64,
     error_z_sum: f64,
@@ -150,9 +198,12 @@ impl DistanceLossStats {
         self.count += 1;
         self.error_sum += diff.abs();
         self.error_sq_sum += diff.powi(2);
-        self.error_z_sum += diff.abs() / estimate.error;
-        for (s, &z) in self.zstats.iter_mut().zip(Z_SCORES.iter()) {
-            s.add_sample(actual, estimate, z);
+        if estimate.error > 0.0 {
+            self.z_count += 1;
+            self.error_z_sum += diff.abs() / estimate.error;
+            for (s, &z) in self.zstats.iter_mut().zip(Z_SCORES.iter()) {
+                s.add_sample(actual, estimate, z);
+            }
         }
     }
 }
@@ -161,6 +212,7 @@ impl Default for DistanceLossStats {
     fn default() -> Self {
         Self {
             count: 0,
+            z_count: 0,
             error_sum: 0.0,
             error_sq_sum: 0.0,
             error_z_sum: 0.0,
@@ -175,13 +227,14 @@ impl Add<DistanceLossStats> for DistanceLossStats {
     fn add(self, rhs: DistanceLossStats) -> Self::Output {
         Self {
             count: self.count + rhs.count,
+            z_count: self.z_count + rhs.z_count,
             error_sum: self.error_sum + rhs.error_sum,
             error_sq_sum: self.error_sq_sum + rhs.error_sq_sum,
             error_z_sum: self.error_z_sum + rhs.error_z_sum,
             zstats: self
                 .zstats
                 .into_iter()
-                .zip(rhs.zstats.into_iter())
+                .zip(rhs.zstats)
                 .map(|(a, b)| a + b)
                 .collect(),
         }

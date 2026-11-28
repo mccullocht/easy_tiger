@@ -7,12 +7,15 @@ use easy_tiger::{
     kmeans::{Params, kmeans},
 };
 use half::slice::HalfFloatSliceExt;
-use indicatif::ParallelProgressIterator;
 use memmap2::Mmap;
 use rand::SeedableRng;
 use rayon::prelude::*;
 use tdigests::TDigest;
 use vectors::{F32VectorCoding, VectorSimilarity, f16};
+
+/// Number of encoded docs scored per query scorer visit so each query's lookup tables / state
+/// stays hot in L1 cache rather than streaming from DRAM on every doc.
+const DOC_TILE_SIZE: usize = 64;
 
 #[derive(Args)]
 pub struct QuantizationRecallArgs {
@@ -184,21 +187,80 @@ pub fn recall(
     let result_len = (k as f64 * args.k_mult) as usize;
     let mut query_k = Vec::with_capacity(query_limit);
     query_k.resize_with(query_limit, || TopNeighbors::new(result_len));
-    (0..doc_vectors.len())
-        .into_par_iter()
-        .progress_with(progress_bar(doc_vectors.len(), "scoring"))
-        .for_each(|d| {
-            let doc_f32 =
-                vectors::prepare_vector_from_f16(&doc_vectors[d], rotator.as_ref(), false, None);
-            let center_idx = select_center_for_doc(&doc_f32, centers.as_ref(), args.similarity);
-            let center = centers.as_ref().map(|cs| cs[center_idx].as_ref());
-            let doc = coder.encode(&vectors::prepare_vector(&doc_f32, None, false, center));
-            for (q, s) in query_scorers.iter().enumerate() {
-                let mut estimate = s[center_idx].estimated_distance(&doc);
-                estimate.error *= args.z_score;
-                query_k[q].add_estimate(d as i64, estimate);
+
+    struct TileDoc {
+        id: i64,
+        center_idx: usize,
+        slot: usize,
+    }
+    struct TileScratch {
+        doc_f32: Vec<f32>,
+        prepared: Vec<f32>,
+        encoded_docs: Vec<u8>,
+        docs: Vec<TileDoc>,
+    }
+
+    let dims = doc_vectors.elem_stride();
+    let encoded_len = coder.byte_len(dims);
+    let tile_count = doc_vectors.len().div_ceil(DOC_TILE_SIZE);
+    let pb = progress_bar(doc_vectors.len(), "scoring");
+    (0..tile_count).into_par_iter().for_each_init(
+        || TileScratch {
+            doc_f32: vec![0.0; dims],
+            prepared: vec![0.0; dims],
+            encoded_docs: vec![0; DOC_TILE_SIZE * encoded_len],
+            docs: Vec::with_capacity(DOC_TILE_SIZE),
+        },
+        |scratch, tile| {
+            let start = tile * DOC_TILE_SIZE;
+            let len = (doc_vectors.len() - start).min(DOC_TILE_SIZE);
+            scratch.docs.clear();
+            for (slot, d) in (start..start + len).enumerate() {
+                doc_vectors[d].convert_to_f32_slice(&mut scratch.doc_f32);
+                vectors::prepare_vector_in_place(
+                    &mut scratch.doc_f32,
+                    rotator.as_ref(),
+                    false,
+                    None,
+                );
+                let center_idx =
+                    select_center_for_doc(&scratch.doc_f32, centers.as_ref(), args.similarity);
+                let out = &mut scratch.encoded_docs[slot * encoded_len..(slot + 1) * encoded_len];
+                if let Some(center) = centers.as_ref().map(|cs| cs[center_idx].as_ref()) {
+                    scratch.prepared.copy_from_slice(&scratch.doc_f32);
+                    vectors::prepare_vector_in_place(
+                        &mut scratch.prepared,
+                        None,
+                        false,
+                        Some(center),
+                    );
+                    coder.encode_to(&scratch.prepared, out);
+                } else {
+                    coder.encode_to(&scratch.doc_f32, out);
+                }
+                scratch.docs.push(TileDoc {
+                    id: d as i64,
+                    center_idx,
+                    slot,
+                });
             }
-        });
+            if num_centers > 1 {
+                scratch.docs.sort_unstable_by_key(|doc| doc.center_idx);
+            }
+            for (q, s) in query_scorers.iter().enumerate() {
+                let top_k = &query_k[q];
+                for doc in &scratch.docs {
+                    let bytes =
+                        &scratch.encoded_docs[doc.slot * encoded_len..(doc.slot + 1) * encoded_len];
+                    let mut estimate = s[doc.center_idx].estimated_distance(bytes);
+                    estimate.error *= args.z_score;
+                    top_k.add_estimate(doc.id, estimate);
+                }
+            }
+            pb.inc(len as u64);
+        },
+    );
+    pb.finish();
 
     let mut depth = Vec::with_capacity(query_k.len());
     let recall_values = query_k

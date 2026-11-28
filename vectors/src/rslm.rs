@@ -188,27 +188,56 @@ impl<const V: usize> F32VectorCoder for Coder1<V> {
 
 pub struct QueryDistance1 {
     similarity: VectorSimilarity,
-    lut: Vec<[f32; 16]>,
+    lut: Vec<[u8; 16]>,
+    delta: f32,
+    bias: f32,
 }
 
 impl QueryDistance1 {
     pub fn new(similarity: VectorSimilarity, query: Cow<'_, [f32]>) -> Self {
-        let lut = query
+        let mut lo = <f32>::INFINITY;
+        let mut hi = <f32>::NEG_INFINITY;
+        let raw_lut: Vec<[f32; 16]> = query
             .as_chunks::<4>()
             .0
             .iter()
             .map(|q| {
                 let mut d4_lut = [0.0f32; 16];
                 for i in 0..16 {
-                    d4_lut[i] = q
+                    let ip = q
                         .iter()
                         .zip(Codebook1::BY_CODE[i].iter())
                         .fold(0.0f32, |ip, (&q, &c)| q.mul_add(c, ip));
+                    lo = lo.min(ip);
+                    hi = hi.max(ip);
+                    d4_lut[i] = ip;
                 }
                 d4_lut
             })
             .collect();
-        Self { similarity, lut }
+
+        let range = hi - lo;
+        let (delta, inv_delta) = if range > 0.0 && range.is_finite() {
+            (range / 255.0, 255.0 / range)
+        } else {
+            (0.0, 0.0)
+        };
+        let bias = if lo.is_finite() {
+            lo * raw_lut.len() as f32
+        } else {
+            0.0
+        };
+        let lut = raw_lut
+            .into_iter()
+            .map(|row| row.map(|v| ((v - lo) * inv_delta).round().clamp(0.0, 255.0) as u8))
+            .collect();
+
+        Self {
+            similarity,
+            lut,
+            delta,
+            bias,
+        }
     }
 }
 
@@ -218,13 +247,13 @@ impl QueryVectorDistance for QueryDistance1 {
         let norm_scale = f32::from_le_bytes(hdr.try_into().unwrap());
         match self.similarity {
             VectorSimilarity::Dot => {
-                let dot = v.iter().zip(self.lut.as_chunks::<2>().0.iter()).fold(
-                    0.0f32,
-                    |dot, (&c, lut)| {
-                        dot.algebraic_add(lut[0][c as usize & 0xf])
-                            .algebraic_add(lut[1][c as usize >> 4])
+                let sum = v.iter().zip(self.lut.as_chunks::<2>().0.iter()).fold(
+                    0u32,
+                    |sum, (&c, lut)| {
+                        sum + lut[0][c as usize & 0xf] as u32 + lut[1][c as usize >> 4] as u32
                     },
                 );
+                let dot = self.delta.mul_add(sum as f32, self.bias);
                 dot.algebraic_mul(norm_scale)
                     .mul_add(-0.5, 0.5)
                     .clamp(0.0, 1.0)

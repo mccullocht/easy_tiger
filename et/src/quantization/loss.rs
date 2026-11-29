@@ -8,14 +8,16 @@ use vectors::{F32VectorCoding, f16};
 
 use crate::ui::progress_bar;
 
+use super::centers::{CentersArgs, select_center_for_doc};
+
 #[derive(Args)]
 pub struct LossArgs {
     /// Vector coding to evaluate.
     #[arg(short, long)]
     format: F32VectorCoding,
-    /// If set, compute the center of the dataset and apply before quantizing.
-    #[arg(long, default_value_t = false)]
-    center: bool,
+
+    #[command(flatten)]
+    centers: CentersArgs,
 
     #[command(flatten)]
     rotation: super::RotationArgs,
@@ -26,27 +28,19 @@ pub fn loss(
     vectors: &(impl VectorStore<Elem = f16> + Send + Sync),
 ) -> io::Result<()> {
     let rotator = args.rotation.rotator(vectors.elem_stride());
-    let mean = if args.center {
-        let mut mean = super::compute_center(vectors);
-        if let Some(r) = rotator.as_ref() {
-            r.rotate(&mut mean);
-        }
-        Some(mean)
-    } else {
-        None
-    };
+    let centers = args.centers.load(vectors.elem_stride(), rotator.as_ref())?;
 
     let coder = args.format.coder();
     let (abs_error, sq_error, magnitude) = (0..vectors.len())
         .into_par_iter()
         .progress_with(progress_bar(vectors.len(), "loss"))
         .map(|i| {
-            let v = vectors::prepare_vector_from_f16(
-                &vectors[i],
-                rotator.as_ref(),
-                false,
-                mean.as_deref(),
-            );
+            let mut v =
+                vectors::prepare_vector_from_f16(&vectors[i], rotator.as_ref(), false, None);
+            let center_idx = select_center_for_doc(&v, centers.as_ref());
+            if let Some(center) = centers.as_ref().map(|cs| cs[center_idx].as_ref()) {
+                vectors::prepare_vector_in_place(&mut v, None, false, Some(center));
+            }
             let encoded = coder.encode(&v);
             let q = coder.decode(&encoded);
             let (abs_error, sq_error, sq_magnitude) = v

@@ -1,21 +1,15 @@
 use std::{io, path::PathBuf};
 
-use crate::{
-    neighbor_util::TopNeighbors,
-    recall::RecallComputer,
-    ui::{progress_bar, progress_spinner},
-};
+use crate::{neighbor_util::TopNeighbors, recall::RecallComputer, ui::progress_bar};
 use clap::Args;
-use easy_tiger::{
-    input::{DerefVectorStore, SubsetViewVectorStore, VecVectorStore, VectorStore},
-    kmeans::{EMeansParams, emeans},
-};
+use easy_tiger::input::{DerefVectorStore, VectorStore};
 use half::slice::HalfFloatSliceExt;
 use memmap2::Mmap;
-use rand::SeedableRng;
 use rayon::prelude::*;
 use tdigests::TDigest;
 use vectors::{F32VectorCoding, VectorSimilarity, f16};
+
+use super::centers::{CentersArgs, select_center_for_doc};
 
 /// Number of encoded docs scored per query scorer visit so each query's lookup tables / state
 /// stays hot in L1 cache rather than streaming from DRAM on every doc.
@@ -59,29 +53,8 @@ pub struct QuantizationRecallArgs {
     #[arg(long, default_value_t = 1.0)]
     z_score: f64,
 
-    /// Number of centers to compute and use.
-    ///
-    /// If 0, the data set will be uncentered.
-    ///
-    /// If 1, a mean vector will be computed and used as the center for all queries and docs.
-    ///
-    /// If >1, e-means will be used to compute centers. Each comparison will happen relative to
-    /// the closest center for each doc.
-    #[arg(long, default_value_t = 0)]
-    centers: usize,
-
-    /// Maximum number of training vectors per centroid when computing 2 or more centers.
-    ///
-    /// If the data set has more than `centers * max_points_per_centroid` vectors, a uniform random
-    /// sample of that size is used for clustering. Set to 0 to disable sampling and train on all
-    /// vectors.
-    #[arg(long, default_value_t = 256)]
-    max_points_per_centroid: usize,
-
-    /// Random seed used for clustering computations.
-    /// Use a fixed value for repeatability.
-    #[arg(long, default_value_t = 0x7774_7370414E4E)]
-    seed: u64,
+    #[command(flatten)]
+    centers: CentersArgs,
 
     #[command(flatten)]
     rotation: super::RotationArgs,
@@ -114,73 +87,9 @@ pub fn recall(
     ))?;
 
     let rotator = args.rotation.rotator(doc_vectors.elem_stride());
-
-    // Centers are computed over unrotated vectors and rotated afterward. Rotation is orthogonal so
-    // this is equivalent to computing centers over rotated vectors.
-    let mut centers = match args.centers {
-        0 => None,
-        1 => {
-            let vectors = SubsetViewVectorStore::new(doc_vectors, (0..doc_vectors.len()).collect());
-            let mean = super::compute_center(&vectors);
-            let mut centers = VecVectorStore::with_capacity(doc_vectors.elem_stride(), 1);
-            centers.push(&mean);
-            Some(centers)
-        }
-        _ => {
-            if args.centers > doc_vectors.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "centers ({}) must not exceed doc vector count ({})",
-                        args.centers,
-                        doc_vectors.len()
-                    ),
-                ));
-            }
-            let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(args.seed);
-            let sample_size = if args.max_points_per_centroid > 0 {
-                args.centers
-                    .saturating_mul(args.max_points_per_centroid)
-                    .min(doc_vectors.len())
-            } else {
-                doc_vectors.len()
-            };
-            let spinner = progress_spinner(format!(
-                "e-means: computing {} centers from {} vectors",
-                args.centers, sample_size,
-            ));
-            let update_spinner = |msg: String| {
-                spinner.set_message(msg);
-                spinner.inc(1);
-            };
-            let centers = if sample_size < doc_vectors.len() {
-                let indices = rand::seq::index::sample(&mut rng, doc_vectors.len(), sample_size);
-                let sample = SubsetViewVectorStore::new(doc_vectors, indices.into_vec());
-                emeans(
-                    &sample,
-                    args.centers,
-                    &EMeansParams::default(),
-                    &mut rng,
-                    update_spinner,
-                )
-            } else {
-                emeans(
-                    doc_vectors,
-                    args.centers,
-                    &EMeansParams::default(),
-                    &mut rng,
-                    update_spinner,
-                )
-            };
-            spinner.finish_using_style();
-            Some(centers)
-        }
-    };
-    if let (Some(r), Some(cs)) = (rotator.as_ref(), centers.as_mut()) {
-        for c in cs.iter_mut() {
-            r.rotate(c);
-        }
-    }
+    let centers = args
+        .centers
+        .load(doc_vectors.elem_stride(), rotator.as_ref())?;
 
     let coder = args.format.coder();
     let num_centers = centers.as_ref().map_or(1, |cs| cs.len());
@@ -247,8 +156,7 @@ pub fn recall(
                     false,
                     None,
                 );
-                let center_idx =
-                    select_center_for_doc(&scratch.doc_f32, centers.as_ref(), args.similarity);
+                let center_idx = select_center_for_doc(&scratch.doc_f32, centers.as_ref());
                 let out = &mut scratch.encoded_docs[slot * encoded_len..(slot + 1) * encoded_len];
                 if let Some(center) = centers.as_ref().map(|cs| cs[center_idx].as_ref()) {
                     scratch.prepared.copy_from_slice(&scratch.doc_f32);
@@ -317,27 +225,4 @@ pub fn recall(
     );
 
     Ok(())
-}
-
-fn select_center_for_doc(
-    doc: &[f32],
-    centers: Option<&VecVectorStore<f32>>,
-    similarity: VectorSimilarity,
-) -> usize {
-    if let Some(centers) = centers {
-        if centers.len() == 1 {
-            0
-        } else {
-            let dist = similarity.distance_f32();
-            centers
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (i, dist.distance_f32(doc, c)))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(i, _)| i)
-                .unwrap()
-        }
-    } else {
-        0
-    }
 }

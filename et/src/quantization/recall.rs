@@ -287,17 +287,23 @@ pub fn recall(
     pb.finish();
 
     let mut depth = Vec::with_capacity(query_k.len());
-    let recall_values = query_k
-        .into_iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let mut results = r.into_neighbors();
-            depth.push(results.len() as f64);
-            results.truncate(k);
-            recall_computer.compute_recall(i, &results)
-        })
-        .collect::<Vec<_>>();
-    println!("{}", recall_computer.summarize(&recall_values));
+    let mut truncated_recall = Vec::with_capacity(query_k.len());
+    let mut untruncated_recall = Vec::with_capacity(query_k.len());
+    for (i, r) in query_k.into_iter().enumerate() {
+        let mut results = r.into_neighbors();
+        depth.push(results.len() as f64);
+        untruncated_recall.push(recall_computer.compute_recall(i, &results));
+        results.truncate(k);
+        truncated_recall.push(recall_computer.compute_recall(i, &results));
+    }
+    println!(
+        "Truncated   {}",
+        recall_computer.summarize(&truncated_recall)
+    );
+    println!(
+        "Untruncated {}",
+        recall_computer.summarize(&untruncated_recall)
+    );
     let mean_depth = depth.iter().copied().sum::<f64>() / depth.len() as f64;
     let digest = TDigest::from_values(depth);
     println!(

@@ -10,7 +10,7 @@ use vectors::{EstimatedDistance, F32VectorCoding, VectorSimilarity, f16};
 
 use crate::ui::progress_bar;
 
-use super::centers::{CentersArgs, select_center_for_doc};
+use super::centers::CentersArgs;
 
 const Z_SCORES: &[f64] = &[1.00, 1.96, 3.00];
 
@@ -139,15 +139,18 @@ pub fn distance_loss(
                         false,
                         None,
                     );
-                    let center_idx = select_center_for_doc(&scratch.prepared, centers.as_ref());
-                    if let Some(center) = centers.as_ref().map(|cs| cs[center_idx].as_ref()) {
+                    let center_idx = if let Some(cs) = centers.as_ref() {
+                        let center_idx = cs.select_center(&scratch.prepared);
                         vectors::prepare_vector_in_place(
                             &mut scratch.prepared,
                             None,
                             false,
-                            Some(center),
+                            Some(&cs[center_idx]),
                         );
-                    }
+                        center_idx
+                    } else {
+                        0
+                    };
                     coder.encode_to(
                         &scratch.prepared,
                         &mut scratch.encoded_docs[slot * encoded_len..(slot + 1) * encoded_len],

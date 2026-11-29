@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use tdigests::TDigest;
 use vectors::{F32VectorCoding, VectorSimilarity, f16};
 
-use super::centers::{CentersArgs, select_center_for_doc};
+use super::centers::CentersArgs;
 
 /// Number of encoded docs scored per query scorer visit so each query's lookup tables / state
 /// stays hot in L1 cache rather than streaming from DRAM on every doc.
@@ -156,20 +156,22 @@ pub fn recall(
                     false,
                     None,
                 );
-                let center_idx = select_center_for_doc(&scratch.doc_f32, centers.as_ref());
                 let out = &mut scratch.encoded_docs[slot * encoded_len..(slot + 1) * encoded_len];
-                if let Some(center) = centers.as_ref().map(|cs| cs[center_idx].as_ref()) {
+                let center_idx = if let Some(cs) = centers.as_ref() {
+                    let center_idx = cs.select_center(&scratch.doc_f32);
                     scratch.prepared.copy_from_slice(&scratch.doc_f32);
                     vectors::prepare_vector_in_place(
                         &mut scratch.prepared,
                         None,
                         false,
-                        Some(center),
+                        Some(&cs[center_idx]),
                     );
                     coder.encode_to(&scratch.prepared, out);
+                    center_idx
                 } else {
                     coder.encode_to(&scratch.doc_f32, out);
-                }
+                    0
+                };
                 scratch.docs.push(TileDoc {
                     id: d as i64,
                     center_idx,

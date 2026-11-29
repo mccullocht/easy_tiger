@@ -284,6 +284,7 @@ fn initialize_emeans_centroids<V>(
     k: usize,
     method: InitializationMethod,
     rng: &mut impl Rng,
+    status: &mut impl FnMut(String),
 ) -> VecVectorStore<f32>
 where
     V: VectorStore + Send + Sync,
@@ -295,12 +296,14 @@ where
     let mut buf = vec![0.0f32; d];
     match method {
         InitializationMethod::Random => {
+            status(format!("e-means: initializing {k} random centroids"));
             for i in index::sample(rng, n, k) {
                 V::Elem::copy_to_f32(&training_data[i], &mut buf);
                 centroids.push(&buf);
             }
         }
         InitializationMethod::KMeansPlusPlus => {
+            status(format!("e-means: k-means++ init 0/{k}"));
             let l2_dist = V::Elem::distance_fn();
             V::Elem::copy_to_f32(&training_data[rng.random_range(0..n)], &mut buf);
             centroids.push(&buf);
@@ -323,6 +326,7 @@ where
                         *dist = candidate;
                     }
                 });
+                status(format!("e-means: k-means++ init {}/{k}", centroids.len()));
             }
         }
     }
@@ -408,6 +412,8 @@ impl SlowEmaState {
 
 /// Revive dead clusters whose count `N_j < threshold_fraction * mean(N)` by splitting live donor
 /// clusters sampled without replacement with probability proportional to `N_{j'}` (Appendix H.1).
+///
+/// Returns the number of clusters revived in this pass.
 #[allow(clippy::too_many_arguments)]
 fn revive_dead_clusters(
     counts: &mut [f64],
@@ -418,16 +424,16 @@ fn revive_dead_clusters(
     threshold_fraction: f64,
     delta: f32,
     rng: &mut impl Rng,
-) {
+) -> usize {
     let k = centroids.len();
     let d = centroids.elem_stride();
     if k < 2 {
-        return;
+        return 0;
     }
 
     let total_count: f64 = counts.iter().sum();
     if total_count <= 0.0 {
-        return;
+        return 0;
     }
     let threshold = threshold_fraction * (total_count / k as f64);
 
@@ -443,7 +449,7 @@ fn revive_dead_clusters(
 
     let num_revivals = dead.len().min(donors.len());
     if num_revivals == 0 {
-        return;
+        return 0;
     }
 
     // If more clusters are dead than available donors, avoid index bias when choosing which dead
@@ -497,6 +503,8 @@ fn revive_dead_clusters(
             le_counts[dead_idx] = 0;
         }
     }
+
+    num_revivals
 }
 
 /// Cluster `training_data` into `k` centroids using e-means (Bessa et al., arXiv:2611.09501).
@@ -504,6 +512,9 @@ fn revive_dead_clusters(
 /// Runs mini-batch EMA updates over `params.epochs` shuffled passes of `training_data`, with
 /// cosine-annealed step sizes, periodic dead-cluster revival via donor splitting, and optional
 /// finalization.
+///
+/// `status` is invoked with human-readable progress messages as initialization, training batches,
+/// and finalization progress. Pass `|_| {}` if status updates are not needed.
 ///
 /// # Panics
 ///
@@ -523,6 +534,7 @@ pub fn emeans<V>(
     k: usize,
     params: &EMeansParams,
     rng: &mut impl Rng,
+    mut status: impl FnMut(String),
 ) -> VecVectorStore<f32>
 where
     V: VectorStore + Send + Sync,
@@ -576,6 +588,7 @@ where
             V::Elem::copy_to_f32(v, &mut buf);
             centroids.push(&buf);
         }
+        status(format!("e-means: {k} centroids from {n} vectors (trivial)"));
         return centroids;
     }
 
@@ -590,7 +603,8 @@ where
     let batches_per_epoch = n / batch_size;
     let total_steps = params.epochs * batches_per_epoch;
 
-    let mut centroids = initialize_emeans_centroids(training_data, k, params.initialization, rng);
+    let mut centroids =
+        initialize_emeans_centroids(training_data, k, params.initialization, rng, &mut status);
 
     let mut counts = vec![INIT_COUNT; k];
     let mut sums = vec![0.0f64; k * d];
@@ -630,6 +644,7 @@ where
 
     let revival_enabled = params.revival_interval > 0 && params.revival_threshold > 0.0;
     let mut step = 0usize;
+    let mut total_revived = 0usize;
 
     for epoch in 0..params.epochs {
         order.shuffle(rng);
@@ -639,6 +654,14 @@ where
             let batch = &order[batch_idx * batch_size..(batch_idx + 1) * batch_size];
             let alpha = cosine_alpha(alpha_0, params.cosine_floor, step, total_steps);
             let gamma = 1.0 - alpha;
+
+            status(format!(
+                "e-means: epoch {}/{} batch {}/{} (B={batch_size}, alpha={alpha:.4}, revived={total_revived})",
+                epoch + 1,
+                params.epochs,
+                batch_idx + 1,
+                batches_per_epoch,
+            ));
 
             // Assign batch vectors to their nearest centroids in parallel.
             assignments
@@ -707,7 +730,7 @@ where
             step += 1;
 
             if revival_enabled && step.is_multiple_of(params.revival_interval) {
-                revive_dead_clusters(
+                total_revived += revive_dead_clusters(
                     &mut counts,
                     &mut sums,
                     &mut centroids,
@@ -729,6 +752,10 @@ where
         if use_last_epoch_mean && is_last_epoch {
             let remainder = &order[batches_per_epoch * batch_size..];
             if !remainder.is_empty() {
+                status(format!(
+                    "e-means: finalizing last-epoch means ({} remainder vectors)",
+                    remainder.len()
+                ));
                 let rem_assignments: Vec<usize> = remainder
                     .par_iter()
                     .map(|&vec_idx| nearest_centroid(&training_data[vec_idx], &centroids, l2_dist))
@@ -764,6 +791,11 @@ where
             }
         }
     }
+
+    status(format!(
+        "e-means: computed {k} centers from {n} vectors ({} epochs, {total_steps} batches, revived={total_revived})",
+        params.epochs
+    ));
 
     centroids
 }
@@ -1061,7 +1093,7 @@ mod tests {
             finalization: FinalizationStrategy::LastEpochMean,
             ..EMeansParams::default()
         };
-        let centroids = emeans(&data, 1, &params, &mut rng);
+        let centroids = emeans(&data, 1, &params, &mut rng, |_| {});
         assert_eq!(centroids.len(), 1);
         for dim in 0..d {
             assert_relative_eq!(centroids[0][dim], expected_mean[dim] as f32, epsilon = 1e-5);
@@ -1077,7 +1109,7 @@ mod tests {
             data.push(&[i as f32, (i * 2) as f32, -(i as f32), 1.0]);
         }
 
-        let centroids = emeans(&data, 5, &EMeansParams::default(), &mut rng);
+        let centroids = emeans(&data, 5, &EMeansParams::default(), &mut rng, |_| {});
         assert_eq!(centroids.len(), 5);
         assert_relative_eq!(compute_mse(&data, &centroids), 0.0, epsilon = 1e-12);
     }
@@ -1094,7 +1126,7 @@ mod tests {
             cosine_floor: 1.0, // keep gamma = 0.0 on every single step!
             ..EMeansParams::default()
         };
-        let centroids = emeans(&data, 12, &params, &mut rng);
+        let centroids = emeans(&data, 12, &params, &mut rng, |_| {});
         assert_eq!(centroids.len(), 12);
         for c in centroids.iter() {
             assert!(c.iter().all(|v| v.is_finite()), "found non-finite centroid");
@@ -1115,7 +1147,7 @@ mod tests {
             initialization: InitializationMethod::KMeansPlusPlus,
             ..EMeansParams::default()
         };
-        let centroids = emeans(&data, k, &params, &mut rng);
+        let centroids = emeans(&data, k, &params, &mut rng, |_| {});
         assert_eq!(centroids.len(), k);
 
         // Every true center should be closely matched by a unique learned centroid.
@@ -1207,7 +1239,7 @@ mod tests {
                 finalization,
                 ..EMeansParams::default()
             };
-            let centroids = emeans(&data, 16, &params, &mut run_rng);
+            let centroids = emeans(&data, 16, &params, &mut run_rng, |_| {});
             assert_eq!(centroids.len(), 16);
             for c in centroids.iter() {
                 assert!(c.iter().all(|v| v.is_finite()));
@@ -1232,7 +1264,7 @@ mod tests {
             initialization: InitializationMethod::KMeansPlusPlus,
             ..EMeansParams::default()
         };
-        let centroids = emeans(&data, 4, &params, &mut rng);
+        let centroids = emeans(&data, 4, &params, &mut rng, |_| {});
         assert_eq!(centroids.len(), 4);
         assert_relative_eq!(compute_mse(&data, &centroids), 0.0, epsilon = 1e-6);
     }
@@ -1245,8 +1277,8 @@ mod tests {
 
         let mut rng1 = Xoshiro256PlusPlus::seed_from_u64(98765);
         let mut rng2 = Xoshiro256PlusPlus::seed_from_u64(98765);
-        let c1 = emeans(&data, 8, &params, &mut rng1);
-        let c2 = emeans(&data, 8, &params, &mut rng2);
+        let c1 = emeans(&data, 8, &params, &mut rng1, |_| {});
+        let c2 = emeans(&data, 8, &params, &mut rng2, |_| {});
 
         assert_eq!(c1.len(), c2.len());
         for (a, b) in c1.iter().zip(c2.iter()) {
@@ -1286,6 +1318,7 @@ mod tests {
                 ..EMeansParams::default()
             },
             &mut rng_on,
+            |_| {},
         );
 
         let mut rng_off = Xoshiro256PlusPlus::seed_from_u64(111);
@@ -1299,6 +1332,7 @@ mod tests {
                 ..EMeansParams::default()
             },
             &mut rng_off,
+            |_| {},
         );
 
         let mse_on = compute_mse(&data, &c_on);
@@ -1349,6 +1383,7 @@ mod tests {
                 ..EMeansParams::default()
             },
             &mut emeans_rng,
+            |_| {},
         );
         let emeans_mse = compute_mse(&data, &emeans_centroids);
 
@@ -1365,7 +1400,7 @@ mod tests {
         let mut data = VecVectorStore::with_capacity(2, 2);
         data.push(&[0.0, 1.0]);
         data.push(&[1.0, 0.0]);
-        emeans(&data, 0, &EMeansParams::default(), &mut rng);
+        emeans(&data, 0, &EMeansParams::default(), &mut rng, |_| {});
     }
 
     #[test]
@@ -1375,7 +1410,7 @@ mod tests {
         let mut data = VecVectorStore::with_capacity(2, 2);
         data.push(&[0.0, 1.0]);
         data.push(&[1.0, 0.0]);
-        emeans(&data, 3, &EMeansParams::default(), &mut rng);
+        emeans(&data, 3, &EMeansParams::default(), &mut rng, |_| {});
     }
 
     #[test]
@@ -1389,7 +1424,7 @@ mod tests {
             epochs: 0,
             ..EMeansParams::default()
         };
-        emeans(&data, 1, &params, &mut rng);
+        emeans(&data, 1, &params, &mut rng, |_| {});
     }
 
     #[test]
@@ -1403,7 +1438,7 @@ mod tests {
             alpha_0: Some(1.5),
             ..EMeansParams::default()
         };
-        emeans(&data, 1, &params, &mut rng);
+        emeans(&data, 1, &params, &mut rng, |_| {});
     }
 
     fn narrow_to_f16(src: &VecVectorStore<f32>) -> VecVectorStore<f16> {
@@ -1463,8 +1498,8 @@ mod tests {
             };
             let mut rng_f16 = Xoshiro256PlusPlus::seed_from_u64(4242);
             let mut rng_f32 = Xoshiro256PlusPlus::seed_from_u64(4242);
-            let c_f16 = emeans(&data_f16, 12, &params, &mut rng_f16);
-            let c_f32 = emeans(&data_f32, 12, &params, &mut rng_f32);
+            let c_f16 = emeans(&data_f16, 12, &params, &mut rng_f16, |_| {});
+            let c_f32 = emeans(&data_f32, 12, &params, &mut rng_f32, |_| {});
 
             assert_eq!(c_f16.len(), c_f32.len());
             for c in c_f16.iter() {
@@ -1495,12 +1530,14 @@ mod tests {
             1,
             &params,
             &mut Xoshiro256PlusPlus::seed_from_u64(1),
+            |_| {},
         );
         let c1_f32 = emeans(
             &data_f32,
             1,
             &params,
             &mut Xoshiro256PlusPlus::seed_from_u64(1),
+            |_| {},
         );
         assert_eq!(c1_f16.len(), 1);
         for dim in 0..11 {
@@ -1513,6 +1550,7 @@ mod tests {
             data_f16.len(),
             &EMeansParams::default(),
             &mut rng,
+            |_| {},
         );
         assert_eq!(cn.len(), data_f16.len());
         assert_relative_eq!(compute_mse(&data_f32, &cn), 0.0, epsilon = 1e-12);
@@ -1531,7 +1569,7 @@ mod tests {
             initialization: InitializationMethod::KMeansPlusPlus,
             ..EMeansParams::default()
         };
-        let centroids = emeans(&data_f16, k, &params, &mut rng);
+        let centroids = emeans(&data_f16, k, &params, &mut rng, |_| {});
         assert_eq!(centroids.len(), k);
 
         let l2_dist = EuclideanDistance::get();
@@ -1553,5 +1591,27 @@ mod tests {
             );
             matched[best_j] = true;
         }
+    }
+
+    #[test]
+    fn emits_status_updates() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(17);
+        let data = make_isotropic_gaussian(100, 8, &mut rng);
+        let params = EMeansParams {
+            epochs: 2,
+            batch_size: Some(30), // 3 batches/epoch + 10 remainder in last epoch
+            ..EMeansParams::default()
+        };
+
+        let mut messages = Vec::new();
+        let _ = emeans(&data, 4, &params, &mut rng, |msg| messages.push(msg));
+
+        // 1 init + 2*3 batches + 1 remainder finalization + 1 completion summary = 9 updates.
+        assert_eq!(messages.len(), 9);
+        assert!(messages[0].contains("initializing"));
+        assert!(messages[1].contains("epoch 1/2 batch 1/3"));
+        assert!(messages[6].contains("epoch 2/2 batch 3/3"));
+        assert!(messages[7].contains("finalizing"));
+        assert!(messages[8].contains("computed 4 centers from 100 vectors"));
     }
 }

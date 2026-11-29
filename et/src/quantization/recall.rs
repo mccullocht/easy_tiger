@@ -1,10 +1,14 @@
 use std::{io, path::PathBuf};
 
-use crate::{neighbor_util::TopNeighbors, recall::RecallComputer, ui::progress_bar};
+use crate::{
+    neighbor_util::TopNeighbors,
+    recall::RecallComputer,
+    ui::{progress_bar, progress_spinner},
+};
 use clap::Args;
 use easy_tiger::{
     input::{DerefVectorStore, SubsetViewVectorStore, VecVectorStore, VectorStore},
-    kmeans::{Params, kmeans},
+    kmeans::{EMeansParams, emeans},
 };
 use half::slice::HalfFloatSliceExt;
 use memmap2::Mmap;
@@ -61,14 +65,18 @@ pub struct QuantizationRecallArgs {
     ///
     /// If 1, a mean vector will be computed and used as the center for all queries and docs.
     ///
-    /// If >1, k-means will be used to compute centers. Each comparison will happen relative to
+    /// If >1, e-means will be used to compute centers. Each comparison will happen relative to
     /// the closest center for each doc.
     #[arg(long, default_value_t = 0)]
     centers: usize,
 
-    /// When computing 2 or more centers, sample the data set to at most this many vectors.
-    #[arg(long, default_value_t = 100_000)]
-    center_sample_size: usize,
+    /// Maximum number of training vectors per centroid when computing 2 or more centers.
+    ///
+    /// If the data set has more than `centers * max_points_per_centroid` vectors, a uniform random
+    /// sample of that size is used for clustering. Set to 0 to disable sampling and train on all
+    /// vectors.
+    #[arg(long, default_value_t = 256)]
+    max_points_per_centroid: usize,
 
     /// Random seed used for clustering computations.
     /// Use a fixed value for repeatability.
@@ -119,37 +127,53 @@ pub fn recall(
             Some(centers)
         }
         _ => {
-            let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(args.seed);
-            let sample_size = args.center_sample_size.min(doc_vectors.len());
-            let sample_vectors = if sample_size < doc_vectors.len() {
-                let indices = rand::seq::index::sample(&mut rng, doc_vectors.len(), sample_size);
-                SubsetViewVectorStore::new(doc_vectors, indices.into_vec())
-            } else {
-                SubsetViewVectorStore::new(doc_vectors, (0..doc_vectors.len()).collect())
-            };
-            println!(
-                "Computing {} centers from a sample of {} vectors",
-                args.centers,
-                sample_vectors.len()
-            );
-            let mut widened_sample =
-                VecVectorStore::with_capacity(doc_vectors.elem_stride(), sample_vectors.len());
-            let mut buf = vec![0.0f32; doc_vectors.elem_stride()];
-            for v in sample_vectors.iter() {
-                v.convert_to_f32_slice(&mut buf);
-                widened_sample.push(&buf);
+            if args.centers > doc_vectors.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "centers ({}) must not exceed doc vector count ({})",
+                        args.centers,
+                        doc_vectors.len()
+                    ),
+                ));
             }
-            let centers = kmeans(
-                &widened_sample,
-                args.centers,
-                &Params {
-                    iters: 100,
-                    epsilon: 0.0001,
-                    ..Params::default()
-                },
-                &mut rng,
-            );
-            Some(centers.unwrap_or_else(|e| e))
+            let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(args.seed);
+            let sample_size = if args.max_points_per_centroid > 0 {
+                args.centers
+                    .saturating_mul(args.max_points_per_centroid)
+                    .min(doc_vectors.len())
+            } else {
+                doc_vectors.len()
+            };
+            let spinner = progress_spinner(format!(
+                "e-means: computing {} centers from {} vectors",
+                args.centers, sample_size,
+            ));
+            let update_spinner = |msg: String| {
+                spinner.set_message(msg);
+                spinner.inc(1);
+            };
+            let centers = if sample_size < doc_vectors.len() {
+                let indices = rand::seq::index::sample(&mut rng, doc_vectors.len(), sample_size);
+                let sample = SubsetViewVectorStore::new(doc_vectors, indices.into_vec());
+                emeans(
+                    &sample,
+                    args.centers,
+                    &EMeansParams::default(),
+                    &mut rng,
+                    update_spinner,
+                )
+            } else {
+                emeans(
+                    doc_vectors,
+                    args.centers,
+                    &EMeansParams::default(),
+                    &mut rng,
+                    update_spinner,
+                )
+            };
+            spinner.finish_using_style();
+            Some(centers)
         }
     };
     if let (Some(r), Some(cs)) = (rotator.as_ref(), centers.as_mut()) {

@@ -7,14 +7,95 @@
 
 use std::f64::consts::PI;
 
+use half::{f16, slice::HalfFloatSliceExt};
 use rand::distr::{Open01, weighted::WeightedIndex};
 use rand::prelude::*;
 use rand::seq::index;
 use rayon::prelude::*;
-use vectors::{F32VectorDistance, float32::EuclideanDistance};
+use vectors::{F32VectorDistance, float16, float32};
 
 use crate::input::{VecVectorStore, VectorStore};
 use crate::kmeans::InitializationMethod;
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for f32 {}
+    impl Sealed for half::f16 {}
+}
+
+/// Element type supported by [`emeans`] (`f32` and `f16`).
+///
+/// Allows running e-means directly over `f16` stores (such as mmapped [`crate::input::DerefVectorStore`]s)
+/// without expanding the dataset to `f32`, using `f32 × f16` distance computation against `f32`
+/// centroids while maintaining EMA sufficient statistics in `f64`.
+pub trait EMeansElem: sealed::Sealed + Copy + Send + Sync + 'static {
+    #[doc(hidden)]
+    type Distance: Copy + Send + Sync;
+
+    #[doc(hidden)]
+    fn distance_fn() -> Self::Distance;
+
+    #[doc(hidden)]
+    fn distance_to_f32(dist: Self::Distance, centroid: &[f32], v: &[Self]) -> f64;
+
+    #[doc(hidden)]
+    fn copy_to_f32(src: &[Self], dst: &mut [f32]);
+
+    #[doc(hidden)]
+    fn add_to_f64(src: &[Self], dst: &mut [f64]);
+}
+
+impl EMeansElem for f32 {
+    type Distance = &'static float32::EuclideanDistance;
+
+    #[inline]
+    fn distance_fn() -> Self::Distance {
+        float32::EuclideanDistance::get()
+    }
+
+    #[inline]
+    fn distance_to_f32(dist: Self::Distance, centroid: &[f32], v: &[Self]) -> f64 {
+        dist.distance_f32(centroid, v)
+    }
+
+    #[inline]
+    fn copy_to_f32(src: &[Self], dst: &mut [f32]) {
+        dst.copy_from_slice(src);
+    }
+
+    #[inline]
+    fn add_to_f64(src: &[Self], dst: &mut [f64]) {
+        for (s, &v) in dst.iter_mut().zip(src.iter()) {
+            *s += v as f64;
+        }
+    }
+}
+
+impl EMeansElem for f16 {
+    type Distance = &'static float16::EuclideanDistance;
+
+    #[inline]
+    fn distance_fn() -> Self::Distance {
+        float16::EuclideanDistance::get()
+    }
+
+    #[inline]
+    fn distance_to_f32(dist: Self::Distance, centroid: &[f32], v: &[Self]) -> f64 {
+        dist.distance_f32_f16(centroid, v)
+    }
+
+    #[inline]
+    fn copy_to_f32(src: &[Self], dst: &mut [f32]) {
+        src.convert_to_f32_slice(dst);
+    }
+
+    #[inline]
+    fn add_to_f64(src: &[Self], dst: &mut [f64]) {
+        for (s, &v) in dst.iter_mut().zip(src.iter()) {
+            *s += f64::from(v.to_f32());
+        }
+    }
+}
 
 /// Initial cluster weight `N_j` (Section 3.1, Algorithm 1).
 ///
@@ -180,15 +261,15 @@ fn cosine_alpha(alpha_0: f64, cosine_floor: f64, step: usize, total_steps: usize
 
 /// Find the index of the nearest centroid to `v` under squared Euclidean distance.
 #[inline]
-fn nearest_centroid(
-    v: &[f32],
+fn nearest_centroid<E: EMeansElem>(
+    v: &[E],
     centroids: &VecVectorStore<f32>,
-    l2_dist: &EuclideanDistance,
+    dist: E::Distance,
 ) -> usize {
     let mut best_idx = 0;
-    let mut best_dist = l2_dist.distance_f32(v, &centroids[0]);
+    let mut best_dist = E::distance_to_f32(dist, &centroids[0], v);
     for (j, c) in centroids.iter().enumerate().skip(1) {
-        let d = l2_dist.distance_f32(v, c);
+        let d = E::distance_to_f32(dist, c, v);
         if d < best_dist {
             best_dist = d;
             best_idx = j;
@@ -198,27 +279,34 @@ fn nearest_centroid(
 }
 
 /// Initialize `k` centroids from `training_data`.
-fn initialize_emeans_centroids(
-    training_data: &(impl VectorStore<Elem = f32> + Send + Sync),
+fn initialize_emeans_centroids<V>(
+    training_data: &V,
     k: usize,
     method: InitializationMethod,
     rng: &mut impl Rng,
-) -> VecVectorStore<f32> {
+) -> VecVectorStore<f32>
+where
+    V: VectorStore + Send + Sync,
+    V::Elem: EMeansElem,
+{
     let n = training_data.len();
     let d = training_data.elem_stride();
     let mut centroids = VecVectorStore::with_capacity(d, k);
+    let mut buf = vec![0.0f32; d];
     match method {
         InitializationMethod::Random => {
             for i in index::sample(rng, n, k) {
-                centroids.push(&training_data[i]);
+                V::Elem::copy_to_f32(&training_data[i], &mut buf);
+                centroids.push(&buf);
             }
         }
         InitializationMethod::KMeansPlusPlus => {
-            let l2_dist = EuclideanDistance::get();
-            centroids.push(&training_data[rng.random_range(0..n)]);
+            let l2_dist = V::Elem::distance_fn();
+            V::Elem::copy_to_f32(&training_data[rng.random_range(0..n)], &mut buf);
+            centroids.push(&buf);
             let mut min_dists: Vec<f64> = (0..n)
                 .into_par_iter()
-                .map(|i| l2_dist.distance_f32(&training_data[i], &centroids[0]))
+                .map(|i| V::Elem::distance_to_f32(l2_dist, &centroids[0], &training_data[i]))
                 .collect();
             while centroids.len() < k {
                 let next_idx = match WeightedIndex::new(min_dists.iter().copied()) {
@@ -226,10 +314,11 @@ fn initialize_emeans_centroids(
                     Err(_) => rng.random_range(0..n),
                 };
                 let c_idx = centroids.len();
-                centroids.push(&training_data[next_idx]);
+                V::Elem::copy_to_f32(&training_data[next_idx], &mut buf);
+                centroids.push(&buf);
                 let c_vec = &centroids[c_idx];
                 min_dists.par_iter_mut().enumerate().for_each(|(i, dist)| {
-                    let candidate = l2_dist.distance_f32(&training_data[i], c_vec);
+                    let candidate = V::Elem::distance_to_f32(l2_dist, c_vec, &training_data[i]);
                     if candidate < *dist {
                         *dist = candidate;
                     }
@@ -429,12 +518,16 @@ fn revive_dead_clusters(
 /// - `params.revival_perturbation` is outside `[0, 1)` or non-finite
 /// - `FinalizationStrategy::SlowEma { speed_multiplier }` has `speed_multiplier <= 0.0` or
 ///   non-finite
-pub fn emeans(
-    training_data: &(impl VectorStore<Elem = f32> + Send + Sync),
+pub fn emeans<V>(
+    training_data: &V,
     k: usize,
     params: &EMeansParams,
     rng: &mut impl Rng,
-) -> VecVectorStore<f32> {
+) -> VecVectorStore<f32>
+where
+    V: VectorStore + Send + Sync,
+    V::Elem: EMeansElem,
+{
     let n = training_data.len();
     let d = training_data.elem_stride();
 
@@ -478,8 +571,10 @@ pub fn emeans(
     // Trivial case: every vector is its own optimal centroid with zero distortion.
     if k == n {
         let mut centroids = VecVectorStore::with_capacity(d, k);
+        let mut buf = vec![0.0f32; d];
         for v in training_data.iter() {
-            centroids.push(v);
+            V::Elem::copy_to_f32(v, &mut buf);
+            centroids.push(&buf);
         }
         return centroids;
     }
@@ -531,7 +626,7 @@ pub fn emeans(
     let mut assignments = vec![0usize; batch_size];
     let mut batch_counts = vec![0usize; k];
     let mut batch_sums = vec![0.0f64; k * d];
-    let l2_dist = EuclideanDistance::get();
+    let l2_dist = V::Elem::distance_fn();
 
     let revival_enabled = params.revival_interval > 0 && params.revival_threshold > 0.0;
     let mut step = 0usize;
@@ -561,9 +656,7 @@ pub fn emeans(
                     sum_c.fill(0.0);
                 }
                 batch_counts[c] += 1;
-                for (s, &v) in sum_c.iter_mut().zip(training_data[vec_idx].iter()) {
-                    *s += v as f64;
-                }
+                V::Elem::add_to_f64(&training_data[vec_idx], sum_c);
             }
 
             // EMA sufficient statistics update (Equation 2) and centroid read-off (Equation 4).
@@ -646,9 +739,7 @@ pub fn emeans(
                         le_sum_c.fill(0.0);
                     }
                     last_epoch_counts[c] += 1;
-                    for (ls, &v) in le_sum_c.iter_mut().zip(training_data[vec_idx].iter()) {
-                        *ls += v as f64;
-                    }
+                    V::Elem::add_to_f64(&training_data[vec_idx], le_sum_c);
                 }
             }
         }
@@ -1313,5 +1404,154 @@ mod tests {
             ..EMeansParams::default()
         };
         emeans(&data, 1, &params, &mut rng);
+    }
+
+    fn narrow_to_f16(src: &VecVectorStore<f32>) -> VecVectorStore<f16> {
+        let d = src.elem_stride();
+        let mut out = VecVectorStore::with_capacity(d, src.len());
+        let mut buf = vec![f16::ZERO; d];
+        for v in src.iter() {
+            buf.convert_from_f32_slice(v);
+            out.push(&buf);
+        }
+        out
+    }
+
+    fn widen_to_f32(src: &VecVectorStore<f16>) -> VecVectorStore<f32> {
+        let d = src.elem_stride();
+        let mut out = VecVectorStore::with_capacity(d, src.len());
+        let mut buf = vec![0.0f32; d];
+        for v in src.iter() {
+            v.convert_to_f32_slice(&mut buf);
+            out.push(&buf);
+        }
+        out
+    }
+
+    #[test]
+    fn f16_matches_widened_f32_across_variants() {
+        let mut data_rng = Xoshiro256PlusPlus::seed_from_u64(31415);
+        // Use a non-SIMD-aligned dimensionality (21) to also exercise SIMD tail handling.
+        let raw_f32 = make_isotropic_gaussian(1_200, 21, &mut data_rng);
+        let data_f16 = narrow_to_f16(&raw_f32);
+        let data_f32 = widen_to_f32(&data_f16);
+
+        let configs = [
+            (InitializationMethod::Random, FinalizationStrategy::None),
+            (
+                InitializationMethod::Random,
+                FinalizationStrategy::LastEpochMean,
+            ),
+            (
+                InitializationMethod::Random,
+                FinalizationStrategy::SlowEma {
+                    speed_multiplier: 0.5,
+                },
+            ),
+            (
+                InitializationMethod::KMeansPlusPlus,
+                FinalizationStrategy::LastEpochMean,
+            ),
+        ];
+
+        for (initialization, finalization) in configs {
+            let params = EMeansParams {
+                epochs: 3,
+                initialization,
+                finalization,
+                ..EMeansParams::default()
+            };
+            let mut rng_f16 = Xoshiro256PlusPlus::seed_from_u64(4242);
+            let mut rng_f32 = Xoshiro256PlusPlus::seed_from_u64(4242);
+            let c_f16 = emeans(&data_f16, 12, &params, &mut rng_f16);
+            let c_f32 = emeans(&data_f32, 12, &params, &mut rng_f32);
+
+            assert_eq!(c_f16.len(), c_f32.len());
+            for c in c_f16.iter() {
+                assert!(c.iter().all(|v| v.is_finite()));
+            }
+            let mse_f16 = compute_mse(&data_f32, &c_f16);
+            let mse_f32 = compute_mse(&data_f32, &c_f32);
+            assert_relative_eq!(mse_f16, mse_f32, max_relative = 1e-4, epsilon = 1e-4);
+        }
+    }
+
+    #[test]
+    fn f16_edge_cases_k_equals_1_and_k_equals_n() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(9001);
+        let raw = make_isotropic_gaussian(53, 11, &mut rng);
+        let data_f16 = narrow_to_f16(&raw);
+        let data_f32 = widen_to_f32(&data_f16);
+
+        // k == 1 with LastEpochMean (including remainder 53 % 16 = 5) matches exact mean.
+        let params = EMeansParams {
+            epochs: 2,
+            batch_size: Some(16),
+            finalization: FinalizationStrategy::LastEpochMean,
+            ..EMeansParams::default()
+        };
+        let c1_f16 = emeans(
+            &data_f16,
+            1,
+            &params,
+            &mut Xoshiro256PlusPlus::seed_from_u64(1),
+        );
+        let c1_f32 = emeans(
+            &data_f32,
+            1,
+            &params,
+            &mut Xoshiro256PlusPlus::seed_from_u64(1),
+        );
+        assert_eq!(c1_f16.len(), 1);
+        for dim in 0..11 {
+            assert_relative_eq!(c1_f16[0][dim], c1_f32[0][dim], epsilon = 1e-6);
+        }
+
+        // k == n returns exact widened vectors with zero MSE.
+        let cn = emeans(
+            &data_f16,
+            data_f16.len(),
+            &EMeansParams::default(),
+            &mut rng,
+        );
+        assert_eq!(cn.len(), data_f16.len());
+        assert_relative_eq!(compute_mse(&data_f32, &cn), 0.0, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn f16_recovers_well_separated_clusters() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(2026);
+        let k = 12;
+        let d = 16;
+        let (raw_f32, true_centers) = make_gaussian_mixture(3_000, d, k, 10.0, 0.2, &mut rng);
+        let data_f16 = narrow_to_f16(&raw_f32);
+
+        let params = EMeansParams {
+            epochs: 4,
+            initialization: InitializationMethod::KMeansPlusPlus,
+            ..EMeansParams::default()
+        };
+        let centroids = emeans(&data_f16, k, &params, &mut rng);
+        assert_eq!(centroids.len(), k);
+
+        let l2_dist = EuclideanDistance::get();
+        let mut matched = vec![false; k];
+        for tc in true_centers.iter() {
+            let (best_j, best_dist) = centroids
+                .iter()
+                .enumerate()
+                .map(|(j, c)| (j, l2_dist.distance_f32(tc, c)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap();
+            assert!(
+                best_dist < 0.25,
+                "true center not accurately recovered from f16 input: min squared dist = {best_dist}"
+            );
+            assert!(
+                !matched[best_j],
+                "two true centers collapsed to same centroid"
+            );
+            matched[best_j] = true;
+        }
     }
 }

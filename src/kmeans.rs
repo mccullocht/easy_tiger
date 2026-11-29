@@ -2,7 +2,7 @@
 
 mod emeans;
 
-pub use emeans::{EMeansParams, FinalizationStrategy, emeans};
+pub use emeans::{EMeansElem, EMeansParams, FinalizationStrategy, emeans};
 
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;

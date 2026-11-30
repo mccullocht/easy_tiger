@@ -2,16 +2,14 @@ use std::{io, path::PathBuf};
 
 use crate::{neighbor_util::TopNeighbors, recall::RecallComputer, ui::progress_bar};
 use clap::Args;
-use easy_tiger::{
-    input::{DerefVectorStore, SubsetViewVectorStore, VecVectorStore, VectorStore},
-    kmeans::{Params, kmeans},
-};
+use easy_tiger::input::{DerefVectorStore, VectorStore};
 use half::slice::HalfFloatSliceExt;
 use memmap2::Mmap;
-use rand::SeedableRng;
 use rayon::prelude::*;
 use tdigests::TDigest;
 use vectors::{F32VectorCoding, VectorSimilarity, f16};
+
+use super::centers::CentersArgs;
 
 /// Number of encoded docs scored per query scorer visit so each query's lookup tables / state
 /// stays hot in L1 cache rather than streaming from DRAM on every doc.
@@ -55,25 +53,8 @@ pub struct QuantizationRecallArgs {
     #[arg(long, default_value_t = 1.0)]
     z_score: f64,
 
-    /// Number of centers to compute and use.
-    ///
-    /// If 0, the data set will be uncentered.
-    ///
-    /// If 1, a mean vector will be computed and used as the center for all queries and docs.
-    ///
-    /// If >1, k-means will be used to compute centers. Each comparison will happen relative to
-    /// the closest center for each doc.
-    #[arg(long, default_value_t = 0)]
-    centers: usize,
-
-    /// When computing 2 or more centers, sample the data set to at most this many vectors.
-    #[arg(long, default_value_t = 100_000)]
-    center_sample_size: usize,
-
-    /// Random seed used for clustering computations.
-    /// Use a fixed value for repeatability.
-    #[arg(long, default_value_t = 0x7774_7370414E4E)]
-    seed: u64,
+    #[command(flatten)]
+    centers: CentersArgs,
 
     #[command(flatten)]
     rotation: super::RotationArgs,
@@ -106,57 +87,9 @@ pub fn recall(
     ))?;
 
     let rotator = args.rotation.rotator(doc_vectors.elem_stride());
-
-    // Centers are computed over unrotated vectors and rotated afterward. Rotation is orthogonal so
-    // this is equivalent to computing centers over rotated vectors.
-    let mut centers = match args.centers {
-        0 => None,
-        1 => {
-            let vectors = SubsetViewVectorStore::new(doc_vectors, (0..doc_vectors.len()).collect());
-            let mean = super::compute_center(&vectors);
-            let mut centers = VecVectorStore::with_capacity(doc_vectors.elem_stride(), 1);
-            centers.push(&mean);
-            Some(centers)
-        }
-        _ => {
-            let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(args.seed);
-            let sample_size = args.center_sample_size.min(doc_vectors.len());
-            let sample_vectors = if sample_size < doc_vectors.len() {
-                let indices = rand::seq::index::sample(&mut rng, doc_vectors.len(), sample_size);
-                SubsetViewVectorStore::new(doc_vectors, indices.into_vec())
-            } else {
-                SubsetViewVectorStore::new(doc_vectors, (0..doc_vectors.len()).collect())
-            };
-            println!(
-                "Computing {} centers from a sample of {} vectors",
-                args.centers,
-                sample_vectors.len()
-            );
-            let mut widened_sample =
-                VecVectorStore::with_capacity(doc_vectors.elem_stride(), sample_vectors.len());
-            let mut buf = vec![0.0f32; doc_vectors.elem_stride()];
-            for v in sample_vectors.iter() {
-                v.convert_to_f32_slice(&mut buf);
-                widened_sample.push(&buf);
-            }
-            let centers = kmeans(
-                &widened_sample,
-                args.centers,
-                &Params {
-                    iters: 100,
-                    epsilon: 0.0001,
-                    ..Params::default()
-                },
-                &mut rng,
-            );
-            Some(centers.unwrap_or_else(|e| e))
-        }
-    };
-    if let (Some(r), Some(cs)) = (rotator.as_ref(), centers.as_mut()) {
-        for c in cs.iter_mut() {
-            r.rotate(c);
-        }
-    }
+    let centers = args
+        .centers
+        .load(doc_vectors.elem_stride(), rotator.as_ref())?;
 
     let coder = args.format.coder();
     let num_centers = centers.as_ref().map_or(1, |cs| cs.len());
@@ -223,21 +156,22 @@ pub fn recall(
                     false,
                     None,
                 );
-                let center_idx =
-                    select_center_for_doc(&scratch.doc_f32, centers.as_ref(), args.similarity);
                 let out = &mut scratch.encoded_docs[slot * encoded_len..(slot + 1) * encoded_len];
-                if let Some(center) = centers.as_ref().map(|cs| cs[center_idx].as_ref()) {
+                let center_idx = if let Some(cs) = centers.as_ref() {
+                    let center_idx = cs.select_center(&scratch.doc_f32);
                     scratch.prepared.copy_from_slice(&scratch.doc_f32);
                     vectors::prepare_vector_in_place(
                         &mut scratch.prepared,
                         None,
                         false,
-                        Some(center),
+                        Some(&cs[center_idx]),
                     );
                     coder.encode_to(&scratch.prepared, out);
+                    center_idx
                 } else {
                     coder.encode_to(&scratch.doc_f32, out);
-                }
+                    0
+                };
                 scratch.docs.push(TileDoc {
                     id: d as i64,
                     center_idx,
@@ -263,17 +197,23 @@ pub fn recall(
     pb.finish();
 
     let mut depth = Vec::with_capacity(query_k.len());
-    let recall_values = query_k
-        .into_iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let mut results = r.into_neighbors();
-            depth.push(results.len() as f64);
-            results.truncate(k);
-            recall_computer.compute_recall(i, &results)
-        })
-        .collect::<Vec<_>>();
-    println!("{}", recall_computer.summarize(&recall_values));
+    let mut truncated_recall = Vec::with_capacity(query_k.len());
+    let mut untruncated_recall = Vec::with_capacity(query_k.len());
+    for (i, r) in query_k.into_iter().enumerate() {
+        let mut results = r.into_neighbors();
+        depth.push(results.len() as f64);
+        untruncated_recall.push(recall_computer.compute_recall(i, &results));
+        results.truncate(k);
+        truncated_recall.push(recall_computer.compute_recall(i, &results));
+    }
+    println!(
+        "Truncated   {}",
+        recall_computer.summarize(&truncated_recall)
+    );
+    println!(
+        "Untruncated {}",
+        recall_computer.summarize(&untruncated_recall)
+    );
     let mean_depth = depth.iter().copied().sum::<f64>() / depth.len() as f64;
     let digest = TDigest::from_values(depth);
     println!(
@@ -287,27 +227,4 @@ pub fn recall(
     );
 
     Ok(())
-}
-
-fn select_center_for_doc(
-    doc: &[f32],
-    centers: Option<&VecVectorStore<f32>>,
-    similarity: VectorSimilarity,
-) -> usize {
-    if let Some(centers) = centers {
-        if centers.len() == 1 {
-            0
-        } else {
-            let dist = similarity.distance_f32();
-            centers
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (i, dist.distance_f32(doc, c)))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(i, _)| i)
-                .unwrap()
-        }
-    } else {
-        0
-    }
 }

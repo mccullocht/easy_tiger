@@ -10,6 +10,8 @@ use vectors::{EstimatedDistance, F32VectorCoding, VectorSimilarity, f16};
 
 use crate::ui::progress_bar;
 
+use super::centers::CentersArgs;
+
 const Z_SCORES: &[f64] = &[1.00, 1.96, 3.00];
 
 /// Number of docs scored per query scorer visit so each query's lookup tables / state stays hot
@@ -37,9 +39,8 @@ pub struct DistanceLossArgs {
     #[arg(long)]
     similarity: VectorSimilarity,
 
-    /// If set, compute the center of the dataset and apply before quantizing.
-    #[arg(long, default_value_t = false)]
-    center: bool,
+    #[command(flatten)]
+    centers: CentersArgs,
 
     #[command(flatten)]
     rotation: super::RotationArgs,
@@ -67,17 +68,10 @@ pub fn distance_loss(
         .min(query_vectors.len());
 
     let rotator = args.rotation.rotator(vectors.elem_stride());
-    let center = if args.center {
-        let mut center = super::compute_center(vectors);
-        if let Some(r) = rotator.as_ref() {
-            r.rotate(&mut center);
-        }
-        Some(center)
-    } else {
-        None
-    };
+    let centers = args.centers.load(vectors.elem_stride(), rotator.as_ref())?;
 
     let coder = args.format.coder();
+    let num_centers = centers.as_ref().map_or(1, |cs| cs.len());
     let query_scorers = (0..query_limit)
         .into_par_iter()
         .map(|i| {
@@ -86,24 +80,35 @@ pub fn distance_loss(
             let f32_dist =
                 F32VectorCoding::F32.query_distance_asymmetric(args.similarity, query.clone());
             // Prepare the query the same way the docs are encoded: rotate then center.
-            let query = vectors::prepare_vector(&query, rotator.as_ref(), false, center.as_deref());
-            let qdist = if args.quantize_query {
-                args.format
-                    .query_distance_symmetric(args.similarity, coder.encode(&query))
-                    .expect("supports symmetric distance")
-            } else {
-                args.format
-                    .query_distance_asymmetric(args.similarity, query)
-            };
-            (f32_dist, qdist)
+            let rotated_query = vectors::prepare_vector(&query, rotator.as_ref(), false, None);
+            let qdists = (0..num_centers)
+                .map(|ci| {
+                    let center = centers.as_ref().map(|cs| cs[ci].as_ref());
+                    let query = vectors::prepare_vector(&rotated_query, None, false, center);
+                    if args.quantize_query {
+                        args.format
+                            .query_distance_symmetric(args.similarity, coder.encode(&query))
+                            .expect("supports symmetric distance")
+                    } else {
+                        args.format
+                            .query_distance_asymmetric(args.similarity, query)
+                    }
+                })
+                .collect::<Vec<_>>();
+            (f32_dist, qdists)
         })
         .collect::<Vec<_>>();
 
+    struct TileDoc {
+        center_idx: usize,
+        slot: usize,
+    }
     struct TileScratch {
         f32_docs: Vec<f32>,
         prepared: Vec<f32>,
         encoded_docs: Vec<u8>,
         actuals: Vec<f64>,
+        docs: Vec<TileDoc>,
     }
 
     let dims = vectors.elem_stride();
@@ -118,36 +123,55 @@ pub fn distance_loss(
                 prepared: vec![0.0; dims],
                 encoded_docs: vec![0; DOC_TILE_SIZE * encoded_len],
                 actuals: vec![0.0; DOC_TILE_SIZE],
+                docs: Vec::with_capacity(DOC_TILE_SIZE),
             },
             |scratch, tile| {
                 let start = tile * DOC_TILE_SIZE;
                 let len = (vectors.len() - start).min(DOC_TILE_SIZE);
-                for (i, d) in (start..start + len).enumerate() {
-                    let doc_f32 = &mut scratch.f32_docs[i * dims..(i + 1) * dims];
+                scratch.docs.clear();
+                for (slot, d) in (start..start + len).enumerate() {
+                    let doc_f32 = &mut scratch.f32_docs[slot * dims..(slot + 1) * dims];
                     vectors[d].convert_to_f32_slice(doc_f32);
                     scratch.prepared.copy_from_slice(doc_f32);
                     vectors::prepare_vector_in_place(
                         &mut scratch.prepared,
                         rotator.as_ref(),
                         false,
-                        center.as_deref(),
+                        None,
                     );
+                    let center_idx = if let Some(cs) = centers.as_ref() {
+                        let center_idx = cs.select_center(&scratch.prepared);
+                        vectors::prepare_vector_in_place(
+                            &mut scratch.prepared,
+                            None,
+                            false,
+                            Some(&cs[center_idx]),
+                        );
+                        center_idx
+                    } else {
+                        0
+                    };
                     coder.encode_to(
                         &scratch.prepared,
-                        &mut scratch.encoded_docs[i * encoded_len..(i + 1) * encoded_len],
+                        &mut scratch.encoded_docs[slot * encoded_len..(slot + 1) * encoded_len],
                     );
+                    scratch.docs.push(TileDoc { center_idx, slot });
+                }
+                if num_centers > 1 {
+                    scratch.docs.sort_unstable_by_key(|doc| doc.center_idx);
                 }
 
                 let mut stats = DistanceLossStats::default();
-                for (f32_dist, qdist) in query_scorers.iter() {
-                    for (i, actual) in scratch.actuals[..len].iter_mut().enumerate() {
-                        let doc_f32 = &scratch.f32_docs[i * dims..(i + 1) * dims];
+                for (f32_dist, qdists) in query_scorers.iter() {
+                    for (slot, actual) in scratch.actuals[..len].iter_mut().enumerate() {
+                        let doc_f32 = &scratch.f32_docs[slot * dims..(slot + 1) * dims];
                         *actual = f32_dist.as_ref().distance(bytemuck::cast_slice(doc_f32));
                     }
-                    for (i, &actual) in scratch.actuals[..len].iter().enumerate() {
-                        let doc_q = &scratch.encoded_docs[i * encoded_len..(i + 1) * encoded_len];
-                        let estimate = qdist.as_ref().estimated_distance(doc_q);
-                        stats.add_sample(actual, estimate);
+                    for doc in &scratch.docs {
+                        let doc_q = &scratch.encoded_docs
+                            [doc.slot * encoded_len..(doc.slot + 1) * encoded_len];
+                        let estimate = qdists[doc.center_idx].as_ref().estimated_distance(doc_q);
+                        stats.add_sample(scratch.actuals[doc.slot], estimate);
                     }
                 }
                 pb.inc(len as u64);

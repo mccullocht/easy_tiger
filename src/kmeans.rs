@@ -1,5 +1,9 @@
 //! An implementation of k-means algorithms for clustering vectors.
 
+mod emeans;
+
+pub use emeans::{EMeansElem, EMeansParams, FinalizationStrategy, emeans};
+
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 

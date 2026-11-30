@@ -193,6 +193,21 @@ impl EuclideanDistance {
             Kernel::AvxF16c => unsafe { x86_64::l2_f16_f16(a, b) },
         }
     }
+
+    /// Compute the squared euclidean (l2) distance between an `f32` vector and an `f16` vector.
+    ///
+    /// Input vectors must be the same length or this function may panic.
+    pub fn distance_f32_f16(&self, a: &[f32], b: &[f16]) -> f64 {
+        let b_bytes = bytemuck::cast_slice(b);
+        let d = match self.0 {
+            Kernel::Scalar => scalar::l2_f32_f16(a, b_bytes),
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => unsafe { aarch64::l2_f32_f16(a, b_bytes) },
+            #[cfg(target_arch = "x86_64")]
+            Kernel::AvxF16c => unsafe { x86_64::l2_f32_f16(a, b_bytes) },
+        } as f64;
+        crate::sanitize_distance(d, false)
+    }
 }
 
 impl VectorDistance for EuclideanDistance {
@@ -232,5 +247,37 @@ impl QueryVectorDistance for EuclideanQueryDistance<'_> {
     fn distance(&self, vector: &[u8]) -> f64 {
         let d: f64 = self.l2(vector).into();
         crate::sanitize_distance(d, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use approx::assert_relative_eq;
+    use half::{f16, slice::HalfFloatSliceExt};
+
+    use super::{EuclideanDistance, EuclideanQueryDistance};
+    use crate::{F32VectorDistance, QueryVectorDistance, float32};
+
+    #[test]
+    fn distance_f32_f16_matches_query_and_f32_distance() {
+        let f16_dist = EuclideanDistance::get();
+        let f32_dist = float32::EuclideanDistance::get();
+        for dim in [1, 3, 4, 7, 8, 15, 16, 21, 32, 67] {
+            let a: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.37).sin()).collect();
+            let b_f16: Vec<f16> = (0..dim)
+                .map(|i| f16::from_f32((i as f32 * 0.53).cos()))
+                .collect();
+            let b_f32 = b_f16.to_f32_vec();
+
+            let direct = f16_dist.distance_f32_f16(&a, &b_f16);
+            let via_query = EuclideanQueryDistance::new(Cow::Borrowed(&a))
+                .distance(bytemuck::cast_slice(&b_f16));
+            let via_f32 = f32_dist.distance_f32(&a, &b_f32);
+
+            assert_relative_eq!(direct, via_query, epsilon = 1e-12);
+            assert_relative_eq!(direct, via_f32, max_relative = 1e-5, epsilon = 1e-5);
+        }
     }
 }

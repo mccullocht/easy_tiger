@@ -1,3 +1,5 @@
+mod centers;
+mod cluster;
 mod distance_loss;
 mod loss;
 mod recall;
@@ -8,11 +10,10 @@ use std::{io, path::PathBuf};
 use clap::{Args, Subcommand};
 
 use easy_tiger::input::{DerefVectorStore, SubsetViewVectorStore, VectorStore};
-use half::slice::HalfFloatSliceExt;
-use indicatif::ProgressIterator;
 use memmap2::Mmap;
 use vectors::{f16, rotate::Rotator};
 
+use cluster::{ClusterArgs, cluster};
 use distance_loss::{DistanceLossArgs, distance_loss};
 use loss::{LossArgs, loss};
 use recall::{QuantizationRecallArgs, recall};
@@ -35,6 +36,8 @@ pub struct QuantizationArgs {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Compute cluster centers and write them to an output file.
+    Cluster(ClusterArgs),
     /// Compute loss resulting from quantization.
     Loss(LossArgs),
     /// Compute loss in distance computation resulting from quantization.
@@ -60,6 +63,7 @@ pub fn quantization(args: QuantizationArgs) -> io::Result<()> {
 
 fn cmd(cmd: Command, vectors: &(impl VectorStore<Elem = f16> + Send + Sync)) -> io::Result<()> {
     match cmd {
+        Command::Cluster(args) => cluster(args, vectors),
         Command::Loss(args) => loss(args, vectors),
         Command::DistanceLoss(args) => distance_loss(args, vectors),
         Command::Recall(args) => recall(args, vectors),
@@ -84,21 +88,4 @@ impl RotationArgs {
     fn rotator(&self, dims: usize) -> Option<Rotator> {
         (self.rotation_seed != 0).then(|| Rotator::new(dims, self.rotation_seed))
     }
-}
-
-fn compute_center(vectors: &impl VectorStore<Elem = f16>) -> Vec<f32> {
-    let mut mean = vec![0.0; vectors.elem_stride()];
-    let mut widened = vec![0.0f32; vectors.elem_stride()];
-    for (i, v) in vectors
-        .iter()
-        .enumerate()
-        .progress_with(crate::ui::progress_bar(vectors.len(), "Computing center"))
-    {
-        v.convert_to_f32_slice(&mut widened);
-        for (d, m) in widened.iter().zip(mean.iter_mut()) {
-            let delta = *d as f64 - *m;
-            *m += delta / (i + 1) as f64;
-        }
-    }
-    mean.into_iter().map(|m| m as f32).collect()
 }

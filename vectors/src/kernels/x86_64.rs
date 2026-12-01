@@ -6,12 +6,12 @@ pub mod avx512 {
         __m128i, _mm_lddqu_si128, _mm512_add_epi32, _mm512_add_epi64, _mm512_and_si512,
         _mm512_broadcast_i32x4, _mm512_loadu_epi8, _mm512_loadu_epi64, _mm512_mullo_epi32,
         _mm512_popcnt_epi32, _mm512_popcnt_epi64, _mm512_reduce_add_epi32, _mm512_reduce_add_epi64,
-        _mm512_set_epi32, _mm512_set1_epi32, _mm512_set1_epi64, _mm512_xor_si512,
+        _mm512_set_epi32, _mm512_set1_epi32, _mm512_set1_epi64,
     };
 
     #[target_feature(enable = "avx512f,avx512vpopcntdq")]
     #[inline]
-    pub unsafe fn bitstring_inner_product<const S: bool>(a: &[u8], b: &[u8]) -> u32 {
+    pub unsafe fn bitstring_inner_product(a: &[u8], b: &[u8]) -> u32 {
         assert_eq!(a.len(), b.len());
         let (ahead, atail) = a.as_chunks::<64>();
         let (bhead, btail) = b.as_chunks::<64>();
@@ -20,11 +20,7 @@ pub mod avx512 {
             for (a, b) in ahead.iter().zip(bhead.iter()) {
                 let a = _mm512_loadu_epi64(a.as_ptr() as *const i64);
                 let b = _mm512_loadu_epi64(b.as_ptr() as *const i64);
-                let d = if S {
-                    _mm512_xor_si512(a, b)
-                } else {
-                    _mm512_and_si512(a, b)
-                };
+                let d = _mm512_and_si512(a, b);
                 ip = _mm512_add_epi64(ip, _mm512_popcnt_epi64(d));
             }
 
@@ -34,7 +30,7 @@ pub mod avx512 {
         if atail.is_empty() {
             ip
         } else {
-            ip + crate::kernels::scalar::bitstring_inner_product_tail::<S>(atail, btail)
+            ip + crate::kernels::scalar::bitstring_inner_product_tail(atail, btail)
         }
     }
 

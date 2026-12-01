@@ -174,12 +174,12 @@ pub fn quantized_normalized_benchmarks(c: &mut Criterion) {
             elements: 1,
             bytes: x.len() as u64,
         });
-        let dist = encoding
-            .distance_symmetric(sim)
-            .expect("supports symmetric distance");
-        group.bench_function(&format!("doc/{sim}"), |b| {
-            b.iter(|| std::hint::black_box(dist.distance(&x, &y)))
-        });
+        let dist = encoding.distance_symmetric(sim);
+        if let Some(dist) = &dist {
+            group.bench_function(&format!("doc/{sim}"), |b| {
+                b.iter(|| std::hint::black_box(dist.distance(&x, &y)))
+            });
+        }
 
         let query_dist = encoding.query_distance_asymmetric(sim, &a);
         group.bench_function(&format!("query/{sim}"), |b| {
@@ -199,14 +199,16 @@ pub fn quantized_normalized_benchmarks(c: &mut Criterion) {
             .map(|x| x.as_slice())
             .collect::<Vec<_>>();
         let mut bulk_out = vec![0.0; BULK_VECTORS];
-        group.bench_function(&format!("doc/{sim}"), |b| {
-            b.iter(|| {
-                std::hint::black_box({
-                    dist.bulk_distance(&x, &bulk_docs, &mut bulk_out);
-                    bulk_out[0]
+        if let Some(dist) = &dist {
+            group.bench_function(&format!("doc/{sim}"), |b| {
+                b.iter(|| {
+                    std::hint::black_box({
+                        dist.bulk_distance(&x, &bulk_docs, &mut bulk_out);
+                        bulk_out[0]
+                    })
                 })
-            })
-        });
+            });
+        }
         group.bench_function(&format!("query/{sim}"), |b| {
             b.iter(|| {
                 std::hint::black_box({

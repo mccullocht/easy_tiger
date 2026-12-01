@@ -1,14 +1,13 @@
 use super::{Kernel, scalar::Scalar};
 
 use std::arch::x86_64::{
-    __m128i, __m512, __m512i, _CMP_GT_OQ, _MM_CMPINT_NLT, _mm_and_si128, _mm_loadu_si128,
-    _mm_movm_epi8, _mm_or_epi32, _mm_set_epi8, _mm_set1_epi8, _mm_slli_epi32, _mm_storeu_epi8,
-    _mm512_abs_ps, _mm512_add_epi32, _mm512_add_ps, _mm512_and_si512, _mm512_broadcast_i32x4,
-    _mm512_castps_si512, _mm512_cmp_epi32_mask, _mm512_cmp_ps_mask, _mm512_dpbusd_epi32,
-    _mm512_loadu_epi8, _mm512_loadu_ps, _mm512_maskz_mov_ps, _mm512_popcnt_epi32,
-    _mm512_reduce_add_epi32, _mm512_reduce_add_ps, _mm512_set_epi64, _mm512_set1_epi8,
-    _mm512_set1_epi32, _mm512_set1_ps, _mm512_shuffle_epi8, _mm512_slli_epi32, _mm512_srli_epi32,
-    _mm512_srlv_epi64, _mm512_sub_epi32, _mm512_ternarylogic_epi32, _mm512_xor_si512,
+    __m128i, __m512, _CMP_GT_OQ, _MM_CMPINT_NLT, _mm_and_si128, _mm_loadu_si128, _mm_movm_epi8,
+    _mm_or_epi32, _mm_set_epi8, _mm_set1_epi8, _mm_slli_epi32, _mm_storeu_epi8, _mm512_abs_ps,
+    _mm512_add_ps, _mm512_and_si512, _mm512_broadcast_i32x4, _mm512_castps_si512,
+    _mm512_cmp_epi32_mask, _mm512_cmp_ps_mask, _mm512_dpbusd_epi32, _mm512_loadu_epi8,
+    _mm512_loadu_ps, _mm512_maskz_mov_ps, _mm512_reduce_add_epi32, _mm512_reduce_add_ps,
+    _mm512_set_epi64, _mm512_set1_epi8, _mm512_set1_epi32, _mm512_set1_ps, _mm512_shuffle_epi8,
+    _mm512_srlv_epi64, _mm512_xor_si512,
 };
 
 struct QuantizationState {
@@ -108,55 +107,6 @@ impl Avx512 {
         (weak_sum, strong_sum, strong_count)
     }
 
-    #[target_feature(enable = "avx512f,avx512vpopcntdq")]
-    #[inline]
-    unsafe fn symmetric_distance_unsafe(a: &[u8], b: &[u8]) -> i32 {
-        let (ac, ar) = a.as_chunks::<128>();
-        let (bc, br) = b.as_chunks::<128>();
-        let mut dist = unsafe {
-            let mut w = _mm512_set1_epi32(0);
-            let mut m = _mm512_set1_epi32(0);
-            let mut s = _mm512_set1_epi32(0);
-            for (a, b) in ac.iter().zip(bc.iter()) {
-                let (a_s, a_m) = Self::bitplane_split1024(a);
-                let (b_s, b_m) = Self::bitplane_split1024(b);
-
-                let smm = _mm512_xor_si512(a_s, b_s);
-                s = _mm512_add_epi32(
-                    s,
-                    _mm512_popcnt_epi32(_mm512_ternarylogic_epi32::<0x40>(a_m, b_m, smm)),
-                );
-                s = _mm512_sub_epi32(
-                    s,
-                    _mm512_popcnt_epi32(_mm512_ternarylogic_epi32::<0x80>(a_m, b_m, smm)),
-                );
-                m = _mm512_add_epi32(
-                    m,
-                    _mm512_popcnt_epi32(_mm512_ternarylogic_epi32::<0x14>(a_m, b_m, smm)),
-                );
-                m = _mm512_sub_epi32(
-                    m,
-                    _mm512_popcnt_epi32(_mm512_ternarylogic_epi32::<0x28>(a_m, b_m, smm)),
-                );
-                w = _mm512_add_epi32(
-                    w,
-                    _mm512_popcnt_epi32(_mm512_ternarylogic_epi32::<0x01>(a_m, b_m, smm)),
-                );
-                w = _mm512_sub_epi32(
-                    w,
-                    _mm512_popcnt_epi32(_mm512_ternarylogic_epi32::<0x02>(a_m, b_m, smm)),
-                );
-            }
-            _mm512_reduce_add_epi32(w) as i32
-                + _mm512_reduce_add_epi32(m) as i32 * 2
-                + _mm512_reduce_add_epi32(s) as i32 * 4
-        };
-        if !ar.is_empty() {
-            dist += Scalar.symmetric_distance(ar, br)
-        }
-        dist
-    }
-
     #[target_feature(enable = "avx512f,avx512vnni,avx512bw")]
     #[inline]
     unsafe fn asymmetric_distance_unsafe(q: &[i8], d: &[u8], weak: i8, strong: i8) -> i32 {
@@ -187,19 +137,6 @@ impl Avx512 {
         };
         dist + Scalar.asymmetric_distance(qr, dr, weak, strong)
     }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn bitplane_split1024(v: &[u8; 128]) -> (__m512i, __m512i) {
-        unsafe {
-            let a = _mm512_loadu_epi8(v.as_ptr() as *const i8);
-            let b = _mm512_loadu_epi8(v.as_ptr().add(64) as *const i8);
-            let m = _mm512_set1_epi8(0x55);
-            let sgn = _mm512_ternarylogic_epi32::<0xCA>(m, _mm512_srli_epi32::<1>(a), b);
-            let mag = _mm512_ternarylogic_epi32::<0xCA>(m, a, _mm512_slli_epi32::<1>(b));
-            (sgn, mag)
-        }
-    }
 }
 
 impl Kernel for Avx512 {
@@ -211,11 +148,6 @@ impl Kernel for Avx512 {
     #[inline]
     fn quantize(&self, v: &[f32], tau: f32, out: &mut [u8]) -> (f32, f32, u32) {
         unsafe { Self::quantize_unsafe(v, tau, out) }
-    }
-
-    #[inline]
-    fn symmetric_distance(&self, a: &[u8], b: &[u8]) -> i32 {
-        unsafe { Self::symmetric_distance_unsafe(a, b) }
     }
 
     #[inline]

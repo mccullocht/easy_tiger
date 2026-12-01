@@ -354,10 +354,10 @@ impl F32VectorCoding {
             (Self::TLVQ2, _) => Box::new(lvq::TurboPrimaryDistance::<2>::new(similarity)),
             (Self::TLVQ4, _) => Box::new(lvq::TurboPrimaryDistance::<4>::new(similarity)),
             (Self::TLVQ8, _) => Box::new(lvq::TurboPrimaryDistance::<8>::new(similarity)),
-            (Self::RaBitQ, _) => Box::new(rabitq::Distance::new(similarity)),
-            (Self::QuIVer, _) => quiver::new_symmetric_distance(),
             (Self::I8, _) => Box::new(int8::Distance::new(similarity)),
-            (Self::TurboQuantM1, _)
+            (Self::RaBitQ, _)
+            | (Self::QuIVer, _)
+            | (Self::TurboQuantM1, _)
             | (Self::TurboQuantM2, _)
             | (Self::TurboQuantM4, _)
             | (Self::TurboQuantM8, _)
@@ -479,10 +479,10 @@ impl F32VectorCoding {
             (_, F32VectorCoding::TLVQ8) => {
                 quantized_qvd!(lvq::TurboPrimaryDistance::<8>::new(similarity), query)
             }
-            (_, Self::RaBitQ) => quantized_qvd!(rabitq::Distance::new(similarity), query),
-            (_, Self::QuIVer) => quiver::new_symmetric_query_distance(query.into()),
             (_, Self::I8) => Box::new(int8::QueryDistance::new(similarity, query.into())),
-            (_, Self::TurboQuantM1)
+            (_, Self::RaBitQ)
+            | (_, Self::QuIVer)
+            | (_, Self::TurboQuantM1)
             | (_, Self::TurboQuantM2)
             | (_, Self::TurboQuantM4)
             | (_, Self::TurboQuantM8)
@@ -896,19 +896,18 @@ mod degenerate_test {
         let ea = coder.encode(a);
         let eb = coder.encode(b);
 
-        let sym = coding
-            .distance_symmetric(sim)
-            .expect("supports symmetric distance");
-        check_finite(
-            &format!("{label} sym(a,b)"),
-            sym.distance(&ea, &eb),
-            angular,
-        );
-        check_finite(
-            &format!("{label} sym(b,a)"),
-            sym.distance(&eb, &ea),
-            angular,
-        );
+        if let Some(sym) = coding.distance_symmetric(sim) {
+            check_finite(
+                &format!("{label} sym(a,b)"),
+                sym.distance(&ea, &eb),
+                angular,
+            );
+            check_finite(
+                &format!("{label} sym(b,a)"),
+                sym.distance(&eb, &ea),
+                angular,
+            );
+        }
 
         let asym = coding.query_distance_asymmetric(sim, a.to_vec());
         check_finite(&format!("{label} asym(a->b)"), asym.distance(&eb), angular);
@@ -920,10 +919,9 @@ mod degenerate_test {
             est.error
         );
 
-        let qsym = coding
-            .query_distance_symmetric(sim, ea.clone())
-            .expect("supports symmetric distance");
-        check_finite(&format!("{label} qsym(a->b)"), qsym.distance(&eb), angular);
+        if let Some(qsym) = coding.query_distance_symmetric(sim, ea.clone()) {
+            check_finite(&format!("{label} qsym(a->b)"), qsym.distance(&eb), angular);
+        }
     }
 
     #[test]

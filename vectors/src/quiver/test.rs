@@ -1,15 +1,11 @@
-use std::borrow::Cow;
-
 use approx::assert_abs_diff_eq;
 use rand::{Rng, RngExt, SeedableRng, TryRng, rngs::SysRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use crate::float32::l2_normalize;
+use crate::{F32VectorCoding, VectorSimilarity, float32::l2_normalize};
 
 use super::{
     Header, new_asymmetric_distance, new_coder, new_scalar_asymmetric_distance, new_scalar_coder,
-    new_scalar_symmetric_distance, new_scalar_symmetric_query_distance, new_symmetric_distance,
-    new_symmetric_query_distance,
 };
 
 /// Number of trials to run per test. Each trial uses a freshly generated random unit vector.
@@ -159,81 +155,7 @@ fn decode_roundtrip_is_sane() {
     }
 }
 
-/// Symmetric distance is computed entirely from integer popcounts of the packed 2-bit vectors,
-/// so -- unlike the header's floating-point aggregates in `encode()` -- the accelerated and
-/// scalar kernels should agree bit-for-bit regardless of chunking/reduction strategy.
-#[test]
-fn symmetric_distance_matches_scalar_512() {
-    let mut rng = seeded_rng();
-    let accelerated = new_symmetric_distance();
-    let scalar = new_scalar_symmetric_distance();
-    for trial in 0..TRIALS {
-        let a = encode_vector(&random_unit_vector(&mut rng, BASE_DIMENSIONS));
-        let b = encode_vector(&random_unit_vector(&mut rng, BASE_DIMENSIONS));
-        assert_eq!(
-            accelerated.distance(&a, &b),
-            scalar.distance(&a, &b),
-            "trial {trial}"
-        );
-    }
-}
-
-/// Same as `symmetric_distance_matches_scalar_512` but with a random number of extra dimensions
-/// on top of the base width, to exercise the SIMD kernels' scalar tail fallback.
-#[test]
-fn symmetric_distance_matches_scalar_tail_dimensions() {
-    let mut rng = seeded_rng();
-    let accelerated = new_symmetric_distance();
-    let scalar = new_scalar_symmetric_distance();
-    for trial in 0..TRIALS {
-        let dimensions = BASE_DIMENSIONS + rng.random_range(1..=128);
-        let a = encode_vector(&random_unit_vector(&mut rng, dimensions));
-        let b = encode_vector(&random_unit_vector(&mut rng, dimensions));
-        assert_eq!(
-            accelerated.distance(&a, &b),
-            scalar.distance(&a, &b),
-            "trial {trial} dimensions {dimensions}"
-        );
-    }
-}
-
-/// `SymmetricalQueryDistance` (bound query vs. streamed doc vectors) wraps the same
-/// `Distance::distance` used above, just through the `QueryVectorDistance` API. Exercise it
-/// separately since it's the API actually used for search.
-#[test]
-fn symmetric_query_distance_matches_scalar_512() {
-    let mut rng = seeded_rng();
-    for trial in 0..TRIALS {
-        let query = encode_vector(&random_unit_vector(&mut rng, BASE_DIMENSIONS));
-        let doc = encode_vector(&random_unit_vector(&mut rng, BASE_DIMENSIONS));
-        let accelerated = new_symmetric_query_distance(Cow::Borrowed(query.as_slice()));
-        let scalar = new_scalar_symmetric_query_distance(Cow::Borrowed(query.as_slice()));
-        assert_eq!(
-            accelerated.distance(&doc),
-            scalar.distance(&doc),
-            "trial {trial}"
-        );
-    }
-}
-
-#[test]
-fn symmetric_query_distance_matches_scalar_tail_dimensions() {
-    let mut rng = seeded_rng();
-    for trial in 0..TRIALS {
-        let dimensions = BASE_DIMENSIONS + rng.random_range(1..=128);
-        let query = encode_vector(&random_unit_vector(&mut rng, dimensions));
-        let doc = encode_vector(&random_unit_vector(&mut rng, dimensions));
-        let accelerated = new_symmetric_query_distance(Cow::Borrowed(query.as_slice()));
-        let scalar = new_scalar_symmetric_query_distance(Cow::Borrowed(query.as_slice()));
-        assert_eq!(
-            accelerated.distance(&doc),
-            scalar.distance(&doc),
-            "trial {trial} dimensions {dimensions}"
-        );
-    }
-}
-
-/// Asymmetric distance (raw f32 query vs. encoded doc vector) is also an exact integer dot
+/// Asymmetric distance (raw f32 query vs. encoded doc vector) is an exact integer dot
 /// product, so accelerated and scalar kernels should agree bit-for-bit.
 #[test]
 fn asymmetric_distance_matches_scalar_512() {
@@ -349,20 +271,23 @@ fn degenerate_inputs_are_finite() {
         let normal = random_unit_vector(&mut rng, BASE_DIMENSIONS);
         let en = encode_vector(&normal);
 
-        let sd = new_symmetric_distance().distance(&encoded, &en);
-        assert!(sd.is_finite(), "{name}: symmetric distance {sd}");
-        assert!(
-            (-1e-6..=1.0 + 1e-6).contains(&sd),
-            "{name}: symmetric distance out of range {sd}"
-        );
-
         // degenerate as the asymmetric query, and as the doc
         let ad = new_asymmetric_distance(v).distance(&en);
         assert!(ad.is_finite(), "{name}: asymmetric distance (query) {ad}");
         let ad = new_asymmetric_distance(&normal).distance(&encoded);
         assert!(ad.is_finite(), "{name}: asymmetric distance (doc) {ad}");
+    }
+}
 
-        let qd = new_symmetric_query_distance(Cow::Owned(encoded.clone())).distance(&en);
-        assert!(qd.is_finite(), "{name}: symmetric query distance {qd}");
+#[test]
+fn no_symmetric_distance() {
+    let encoded = new_coder().encode(&vec![0.5f32; BASE_DIMENSIONS]);
+    for sim in VectorSimilarity::all() {
+        assert!(F32VectorCoding::QuIVer.distance_symmetric(sim).is_none());
+        assert!(
+            F32VectorCoding::QuIVer
+                .query_distance_symmetric(sim, encoded.as_slice())
+                .is_none()
+        );
     }
 }

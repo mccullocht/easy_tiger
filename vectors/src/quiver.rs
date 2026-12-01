@@ -8,8 +8,7 @@ mod test;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
-use crate::{F32VectorCoder, QueryVectorDistance, VectorDistance};
-use std::borrow::Cow;
+use crate::{F32VectorCoder, QueryVectorDistance};
 
 /// Encapsulates operations that we may choose to accelerate using platform-specific intrinsics.
 trait Kernel: Send + Sync {
@@ -19,9 +18,6 @@ trait Kernel: Send + Sync {
     /// Quantize `v` to `out` using `tau` to split the magnitude bit.
     /// Returns the sum of the weak values, sum of the strong values, and number of strong values.
     fn quantize(&self, v: &[f32], tau: f32, out: &mut [u8]) -> (f32, f32, u32);
-
-    /// Compute symmetric distance between two vectors packed using `TurboPacker<2>`.
-    fn symmetric_distance(&self, a: &[u8], b: &[u8]) -> i32;
 
     /// Compute the asymmetric distance between an i8 quantized query vector and a document vector
     /// packed using `TurboPacker<2>` where the magnitude bit represents `weak` or `strong`.
@@ -127,55 +123,6 @@ impl<K: Kernel> F32VectorCoder for Coder<K> {
     }
 }
 
-/// Symmetric distance computation for QuiVer vectors.
-///
-/// Distance computation is a cosine similarity considering magnitude; stored weak/strong values
-/// are not considered as part of the product or magnitude.
-struct Distance<K: Kernel>(K);
-
-impl<K: Kernel> VectorDistance for Distance<K> {
-    fn distance(&self, query: &[u8], doc: &[u8]) -> f64 {
-        let (query_header, query) = Header::split_and_decode(query);
-        let (doc_header, doc) = Header::split_and_decode(doc);
-
-        let raw_dist = self.0.symmetric_distance(query, doc);
-        // Use strong count to compute a more accurate denominator for cosine similarity.
-        let dim = query.len() as u32 * 4;
-        let q_mag = query_header.strong_count * 4 + (dim - query_header.strong_count);
-        let d_mag = doc_header.strong_count * 4 + (dim - doc_header.strong_count);
-        let norm_factor = ((q_mag as u64 * d_mag as u64) as f64).sqrt();
-
-        // Divide raw distance by norm_factor to get value in [-1,+1], then invert and add to get a
-        // distance in [0,1]. `norm_factor` is zero only for an empty vector.
-        let d = if norm_factor > 0.0 {
-            (raw_dist as f64 / norm_factor) * -0.5 + 0.5
-        } else {
-            0.5
-        };
-        crate::sanitize_distance(d, true)
-    }
-}
-
-struct SymmetricalQueryDistance<'q, K: Kernel> {
-    dist: Distance<K>,
-    query: Cow<'q, [u8]>,
-}
-
-impl<'q, K: Kernel> SymmetricalQueryDistance<'q, K> {
-    fn new(kernel: K, query: Cow<'q, [u8]>) -> Self {
-        Self {
-            dist: Distance(kernel),
-            query,
-        }
-    }
-}
-
-impl<K: Kernel> QueryVectorDistance for SymmetricalQueryDistance<'_, K> {
-    fn distance(&self, vector: &[u8]) -> f64 {
-        self.dist.distance(self.query.as_ref(), vector)
-    }
-}
-
 #[inline(always)]
 fn quantize_i8(value: f32, scale: f32) -> i8 {
     (value * scale).round() as i8
@@ -254,42 +201,6 @@ pub fn new_coder() -> Box<dyn F32VectorCoder> {
 #[cfg(test)]
 pub(crate) fn new_scalar_coder() -> Box<dyn F32VectorCoder> {
     Box::new(Coder(scalar::Scalar))
-}
-
-pub fn new_symmetric_distance() -> Box<dyn VectorDistance> {
-    #[cfg(target_arch = "aarch64")]
-    if cpu_feature!("neon") {
-        return Box::new(Distance(aarch64::Neon));
-    }
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx512f") {
-        return Box::new(Distance(x86_64::Avx512));
-    }
-    Box::new(Distance(scalar::Scalar))
-}
-
-#[cfg(test)]
-pub(crate) fn new_scalar_symmetric_distance() -> Box<dyn VectorDistance> {
-    Box::new(Distance(scalar::Scalar))
-}
-
-pub fn new_symmetric_query_distance<'a>(query: Cow<'a, [u8]>) -> Box<dyn QueryVectorDistance + 'a> {
-    #[cfg(target_arch = "aarch64")]
-    if cpu_feature!("neon") {
-        return Box::new(SymmetricalQueryDistance::new(aarch64::Neon, query));
-    }
-    #[cfg(target_arch = "x86_64")]
-    if cpu_feature!("avx512f") && cpu_feature!("avx512vpopcntdq") {
-        return Box::new(SymmetricalQueryDistance::new(x86_64::Avx512, query));
-    }
-    Box::new(SymmetricalQueryDistance::new(scalar::Scalar, query))
-}
-
-#[cfg(test)]
-pub(crate) fn new_scalar_symmetric_query_distance<'a>(
-    query: Cow<'a, [u8]>,
-) -> Box<dyn QueryVectorDistance + 'a> {
-    Box::new(SymmetricalQueryDistance::new(scalar::Scalar, query))
 }
 
 pub fn new_asymmetric_distance(query: &[f32]) -> Box<dyn QueryVectorDistance> {

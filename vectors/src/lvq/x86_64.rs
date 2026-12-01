@@ -371,7 +371,7 @@ pub unsafe fn primary_decode_avx512<const B: usize>(
 #[inline]
 pub unsafe fn dot_u8_avx512<const B: usize>(a: &[u8], b: &[u8]) -> u32 {
     match B {
-        1 => crate::kernels::x86_64::avx512::bitstring_inner_product::<false>(a, b),
+        1 => crate::kernels::x86_64::avx512::bitstring_inner_product(a, b),
         2 => {
             let mut dot0 = _mm512_set1_epi32(0);
             let mut dot1 = _mm512_set1_epi32(0);

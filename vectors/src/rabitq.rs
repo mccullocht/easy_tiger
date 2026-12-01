@@ -14,8 +14,8 @@ mod x86_64;
 use rand::{RngExt, SeedableRng};
 
 use crate::{
-    EstimatedDistance, F32VectorCoder, QueryVectorDistance, VectorDistance, VectorSimilarity,
-    float32, packing::TurboPacker,
+    EstimatedDistance, F32VectorCoder, QueryVectorDistance, VectorSimilarity, float32,
+    packing::TurboPacker,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -194,69 +194,6 @@ impl F32VectorCoder for Coder {
 
     fn dimensions(&self, byte_len: usize) -> usize {
         (byte_len - Header::LEN) * 8
-    }
-}
-
-/// Symmetric distance between two RaBitQ codes.
-///
-/// Each quantized component is `±1/√D`, so hamming distance `h` gives the inner product of the two
-/// quantized unit vectors directly: `⟨ū_q, ū_d⟩ = (D - 2h) / D`. That value is a badly biased
-/// estimate of the inner product of the *unquantized* unit vectors -- it is pulled hard toward
-/// zero.
-///
-/// The debiasing transform comes from the arcsine law: if two components are jointly Gaussian with
-/// correlation `ρ` then `E[sign(x)·sign(y)] = (2/π)·arcsin(ρ)`. Averaged over the dimensions that
-/// makes `⟨ū_q, ū_d⟩` an estimate of `(2/π)·arcsin⟨u_q, u_d⟩`, so inverting recovers
-/// `⟨u_q, u_d⟩ ≈ sin(π/2 · ⟨ū_q, ū_d⟩)`. The joint Gaussian assumption is the same isotropy
-/// assumption that makes the random rotation callers are expected to apply worthwhile.
-///
-/// The stored l2 norms then recover the distance between the (possibly centered) input vectors.
-#[derive(Debug)]
-pub struct Distance {
-    k: Kernel,
-    similarity: VectorSimilarity,
-}
-
-impl Distance {
-    pub fn new(similarity: VectorSimilarity) -> Self {
-        Self {
-            k: Kernel::default(),
-            similarity,
-        }
-    }
-}
-
-impl VectorDistance for Distance {
-    fn distance(&self, query: &[u8], doc: &[u8]) -> f64 {
-        let (qheader, query) = Header::decode(query);
-        let (dheader, doc) = Header::decode(doc);
-
-        let dim = query.len() * 8;
-        let h = match self.k {
-            Kernel::Scalar => crate::kernels::scalar::bitstring_inner_product::<true>(query, doc),
-            #[cfg(target_arch = "aarch64")]
-            Kernel::Neon => {
-                crate::kernels::aarch64::neon::bitstring_inner_product::<true>(query, doc)
-            }
-            #[cfg(target_arch = "x86_64")]
-            Kernel::Avx512 => unsafe {
-                crate::kernels::x86_64::avx512::bitstring_inner_product::<true>(query, doc)
-            },
-        };
-
-        // Each matching bit contributes 1/D and each mismatch -1/D.
-        let quantized_ip = (dim as f64 - 2.0 * h as f64) / dim as f64;
-        // Invert the arcsine law to debias the estimate of the unquantized inner product.
-        let ip = (std::f64::consts::FRAC_PI_2 * quantized_ip).sin();
-
-        let qnorm: f64 = qheader.l2_norm.into();
-        let dnorm: f64 = dheader.l2_norm.into();
-        let l2_dist = qnorm.powi(2) + dnorm.powi(2) - 2.0 * qnorm * dnorm * ip;
-        let d = match self.similarity {
-            VectorSimilarity::Euclidean => l2_dist,
-            VectorSimilarity::Dot => (0.25 * l2_dist).clamp(0.0, 1.0),
-        };
-        crate::sanitize_distance(d, self.similarity.angular())
     }
 }
 
@@ -439,8 +376,8 @@ mod test {
     }
 
     /// The distance the codec is trying to estimate between two already-prepared vectors, computed
-    /// with an *exact* inner product. The gap between this and [`Distance`] / [`QueryDistance`]
-    /// output is pure quantization error.
+    /// with an *exact* inner product. The gap between this and [`QueryDistance`] output is pure
+    /// quantization error.
     fn exact_distance(similarity: VectorSimilarity, a: &[f32], b: &[f32]) -> f64 {
         let l2 = squared_l2(a, b);
         match similarity {
@@ -531,9 +468,6 @@ mod test {
             let normal = crate::prepare_vector(gauss_vec(&mut rng, DIM), None, true, None);
             let en = coder.encode(&normal);
             for sim in VectorSimilarity::all() {
-                let sd = Distance::new(sim).distance(&encoded, &en);
-                assert!(sd.is_finite(), "{name} {sim}: symmetric distance {sd}");
-
                 // Degenerate as the query (exercises QueryDistance::new + cos_error).
                 let qd = QueryDistance::new(sim, v);
                 let est = qd.estimated_distance(&en);
@@ -570,46 +504,6 @@ mod test {
             crate::prepare_vector(&raw_a, None, l2n, Some(&center)),
             crate::prepare_vector(&raw_b, None, l2n, Some(&center)),
         )
-    }
-
-    fn eval_symmetric(similarity: VectorSimilarity) {
-        let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0x5eed01);
-        let coder = Coder::new();
-        let dist = Distance::new(similarity);
-
-        let mut bias = 0.0f64;
-        let mut mae = 0.0f64;
-        for _ in 0..TRIALS {
-            let rho: f32 = rng.random_range(0.0f32..1.0);
-            let (a, b) = centered_pair(&mut rng, similarity, rho);
-
-            let ea = coder.encode(&a);
-            let eb = coder.encode(&b);
-            let (ha, _) = Header::decode(&ea);
-            let (hb, _) = Header::decode(&eb);
-            // Normalize errors by the norms so Euclidean and Dot bins are comparable.
-            let scale = 2.0 * ha.l2_norm as f64 * hb.l2_norm as f64;
-
-            let est = dist.distance(&ea, &eb);
-            let exact = exact_distance(similarity, &a, &b);
-            bias += (est - exact) / scale;
-            mae += ((est - exact) / scale).abs();
-        }
-        bias /= TRIALS as f64;
-        mae /= TRIALS as f64;
-        eprintln!("SYM {similarity:?} centered bias={bias:.4} mae={mae:.4}");
-        assert!(bias.abs() < 0.03, "bias {bias} too large (mae {mae})");
-        assert!(mae < 0.15, "mae {mae} too large (bias {bias})");
-    }
-
-    #[test]
-    fn symmetric_euclidean() {
-        eval_symmetric(VectorSimilarity::Euclidean);
-    }
-
-    #[test]
-    fn symmetric_dot() {
-        eval_symmetric(VectorSimilarity::Dot);
     }
 
     fn eval_asymmetric(similarity: VectorSimilarity) {
@@ -662,70 +556,20 @@ mod test {
         eval_asymmetric(VectorSimilarity::Dot);
     }
 
-    /// The symmetric estimator should be near unbiased across the whole similarity range, and
-    /// should beat raw hamming badly on the correlated pairs that decide ranking.
     #[test]
-    fn symmetric_debias() {
-        const DIM: usize = 512;
-        let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0x9e3779b9);
-        let coder = Coder::new();
-        let dist = Distance::new(VectorSimilarity::Euclidean);
-
-        // Sums of signed error, absolute error, raw hamming absolute error, and count, for pairs
-        // binned by their true cosine. Errors are normalized by the norms so bins are comparable.
-        let mut bins = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); 10];
-        for _ in 0..4096 {
-            let rho: f32 = rng.random_range(0.0f32..1.0);
-            let a = (0..DIM).map(|_| gauss(&mut rng)).collect::<Vec<_>>();
-            let b = a
-                .iter()
-                .map(|x| rho * x + (1.0 - rho * rho).sqrt() * gauss(&mut rng))
-                .collect::<Vec<_>>();
-
-            let mut ea = vec![0u8; coder.byte_len(DIM)];
-            let mut eb = vec![0u8; coder.byte_len(DIM)];
-            coder.encode_to(&a, &mut ea);
-            coder.encode_to(&b, &mut eb);
-            let (ha, va) = Header::decode(&ea);
-            let (hb, vb) = Header::decode(&eb);
-            let (anorm, bnorm) = (ha.l2_norm as f64, hb.l2_norm as f64);
-
-            let dot = a
-                .iter()
-                .zip(b.iter())
-                .map(|(x, y)| *x as f64 * *y as f64)
-                .sum::<f64>();
-            let cos = dot / (anorm * bnorm);
-            let exact = anorm.powi(2) + bnorm.powi(2) - 2.0 * dot;
-
-            // Raw hamming, i.e. what the estimate would be without the arcsine transform.
-            let hamming = va
-                .iter()
-                .zip(vb.iter())
-                .map(|(x, y)| (x ^ y).count_ones())
-                .sum::<u32>();
-            let raw_ip = (DIM as f64 - 2.0 * hamming as f64) / DIM as f64;
-            let raw = anorm.powi(2) + bnorm.powi(2) - 2.0 * anorm * bnorm * raw_ip;
-
-            let scale = 2.0 * anorm * bnorm;
-            let bin = &mut bins[((cos.max(0.0) * 10.0) as usize).min(9)];
-            bin.0 += (dist.distance(&ea, &eb) - exact) / scale;
-            bin.1 += ((dist.distance(&ea, &eb) - exact) / scale).abs();
-            bin.2 += ((raw - exact) / scale).abs();
-            bin.3 += 1.0;
-        }
-
-        for (i, bin) in bins.iter().enumerate() {
-            assert!(bin.3 > 0.0, "bin {i} is empty");
-            let (bias, mae, raw_mae) = (bin.0 / bin.3, bin.1 / bin.3, bin.2 / bin.3);
-            assert!(bias.abs() < 0.02, "bin {i} bias {bias} is too large");
-            // Above the near-orthogonal bins the debiased estimate should be clearly better.
-            if i >= 2 {
-                assert!(
-                    mae < raw_mae * 0.75,
-                    "bin {i} mae {mae} vs raw hamming mae {raw_mae}"
-                );
-            }
+    fn no_symmetric_distance() {
+        let encoded = Coder::new().encode(&vec![0.5f32; DIM]);
+        for sim in VectorSimilarity::all() {
+            assert!(
+                crate::F32VectorCoding::RaBitQ
+                    .distance_symmetric(sim)
+                    .is_none()
+            );
+            assert!(
+                crate::F32VectorCoding::RaBitQ
+                    .query_distance_symmetric(sim, encoded.as_slice())
+                    .is_none()
+            );
         }
     }
 

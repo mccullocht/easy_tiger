@@ -3,12 +3,12 @@
 /// Neon-specific implementations of kernel functions.
 pub mod neon {
     use std::arch::aarch64::{
-        vaddlvq_u16, vaddq_u8, vaddq_u16, vandq_u8, vcntq_u8, vdupq_n_u16, veorq_u8, vld1q_u8,
-        vld1q_u8_x2, vld1q_u8_x4, vpaddlq_u8,
+        vaddlvq_u16, vaddq_u8, vaddq_u16, vandq_u8, vcntq_u8, vdupq_n_u16, vld1q_u8, vld1q_u8_x2,
+        vld1q_u8_x4, vpaddlq_u8,
     };
 
     #[inline]
-    pub fn bitstring_inner_product<const S: bool>(a: &[u8], b: &[u8]) -> u32 {
+    pub fn bitstring_inner_product(a: &[u8], b: &[u8]) -> u32 {
         assert_eq!(a.len(), b.len());
         let (ahead, atail) = a.as_chunks::<32>();
         let (bhead, btail) = b.as_chunks::<32>();
@@ -18,11 +18,7 @@ pub mod neon {
                 let a = vld1q_u8_x2(a.as_ptr());
                 let b = vld1q_u8_x2(b.as_ptr());
 
-                let d = if S {
-                    [veorq_u8(a.0, b.0), veorq_u8(a.1, b.1)]
-                } else {
-                    [vandq_u8(a.0, b.0), vandq_u8(a.1, b.1)]
-                };
+                let d = [vandq_u8(a.0, b.0), vandq_u8(a.1, b.1)];
 
                 ip = vaddq_u16(ip, vpaddlq_u8(vaddq_u8(vcntq_u8(d[0]), vcntq_u8(d[1]))));
             }
@@ -33,7 +29,7 @@ pub mod neon {
         if atail.is_empty() {
             ip
         } else {
-            ip + crate::kernels::scalar::bitstring_inner_product_tail::<S>(atail, btail)
+            ip + crate::kernels::scalar::bitstring_inner_product_tail(atail, btail)
         }
     }
 

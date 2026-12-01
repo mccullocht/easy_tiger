@@ -656,7 +656,7 @@ unsafe fn lvq_dot_u8_u4(q: &[u8], d: &[u8]) -> u32 {
 #[inline]
 pub fn dot_u8<const B: usize>(a: &[u8], b: &[u8]) -> u32 {
     match B {
-        1 => crate::kernels::aarch64::neon::bitstring_inner_product::<false>(a, b),
+        1 => crate::kernels::aarch64::neon::bitstring_inner_product(a, b),
         2 => unsafe { lvq_dot_u2(a, b) },
         4 => unsafe { lvq_dot_u4(a, b) },
         8 => unsafe { lvq_dot_u8(a, b) },

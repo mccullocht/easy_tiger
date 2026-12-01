@@ -14,8 +14,8 @@ mod x86_64;
 use rand::{RngExt, SeedableRng};
 
 use crate::{
-    EstimatedDistance, F32VectorCoder, QueryVectorDistance, VectorDistance, VectorSimilarity,
-    float32, packing::TurboPacker,
+    CenterAdjustment, EstimatedDistance, F32VectorCoder, QueryVectorDistance, VectorDistance,
+    VectorSimilarity, float32, packing::TurboPacker,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -381,12 +381,24 @@ impl QueryDistance {
 }
 
 impl QueryVectorDistance for QueryDistance {
-    fn distance(&self, vector: &[u8]) -> f64 {
+    fn distance(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for RaBitQ"
+        );
         let (header, vector) = Header::decode(vector);
         self.distance_internal(header, vector)
     }
 
-    fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+    fn estimated_distance(
+        &self,
+        vector: &[u8],
+        center: Option<CenterAdjustment>,
+    ) -> EstimatedDistance {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for RaBitQ"
+        );
         let (header, vector) = Header::decode(vector);
         let l2_error = 2.0 * self.l2_norm as f64 * header.l2_norm as f64 * self.cos_error(header);
         let error = match self.similarity {
@@ -536,7 +548,7 @@ mod test {
 
                 // Degenerate as the query (exercises QueryDistance::new + cos_error).
                 let qd = QueryDistance::new(sim, v);
-                let est = qd.estimated_distance(&en);
+                let est = qd.estimated_distance(&en, None);
                 assert!(
                     est.distance.is_finite() && est.error.is_finite() && est.error >= 0.0,
                     "{name} {sim}: bad estimated distance {est:?}"
@@ -544,7 +556,7 @@ mod test {
 
                 // Degenerate as the doc.
                 let qn = QueryDistance::new(sim, &normal);
-                let est = qn.estimated_distance(&encoded);
+                let est = qn.estimated_distance(&encoded, None);
                 assert!(
                     est.distance.is_finite() && est.error.is_finite() && est.error >= 0.0,
                     "{name} {sim}: bad estimated distance (doc) {est:?}"
@@ -630,13 +642,13 @@ mod test {
             let scale = 2.0 * qnorm * hd.l2_norm as f64;
 
             let exact = exact_distance(similarity, &q, &d);
-            let est = qd.distance(&ed);
+            let est = qd.distance(&ed, None);
             bias += (est - exact) / scale;
             mae += ((est - exact) / scale).abs();
 
             // The estimated_distance error is a ~1 sigma statistical bound; Z=3 should almost
             // always contain the true distance.
-            let ed_est = qd.estimated_distance(&ed);
+            let ed_est = qd.estimated_distance(&ed, None);
             assert!(ed_est.error > 0.0, "error bound not populated");
             assert!((ed_est.distance - est).abs() < 1e-9);
             if (exact - ed_est.distance).abs() <= 3.0 * ed_est.error + 1e-9 {

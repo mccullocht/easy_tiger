@@ -23,7 +23,7 @@ pub fn exhaustive_search(
         let (_, block_bytes) = entry.map_err(io::Error::from)?;
         let block = PostingBlock::new(block_bytes, vector_len).expect("valid block");
         for (id, vector) in block.iter() {
-            let dist = distance_fn.distance(vector);
+            let dist = distance_fn.distance(vector, None);
             let candidate = Neighbor::new(id, dist);
             if candidate > min_competitive {
                 continue;

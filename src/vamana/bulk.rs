@@ -465,7 +465,7 @@ where
             let in_flight_vertex_vector = vector_store.get(in_flight_vertex as i64).unwrap()?;
             let n = Neighbor::new(
                 in_flight_vertex as i64,
-                vertex_dist_fn.distance(in_flight_vertex_vector),
+                vertex_dist_fn.distance(in_flight_vertex_vector, None),
             );
             // If the queue is full and n is worse than all other edges, skip.
             if edges.len() >= limit && n >= *edges.last().unwrap() {

@@ -57,7 +57,7 @@ impl Centers {
         let mut prune_at = INLINE_CAP;
         let mut candidates: SmallVec<[(usize, f64); INLINE_CAP]> = SmallVec::new();
         for (i, q_center) in self.quantized.iter().enumerate() {
-            let est = qdist.estimated_distance(q_center);
+            let est = qdist.estimated_distance(q_center, None);
             let lb = est.distance - est.error;
             if lb <= min_ub {
                 let ub = est.distance + est.error;
@@ -324,7 +324,7 @@ mod test {
             let estimates: Vec<_> = centers
                 .quantized
                 .iter()
-                .map(|q| qdist.estimated_distance(q))
+                .map(|q| qdist.estimated_distance(q, None))
                 .collect();
             let expected_min_ub = estimates
                 .iter()
@@ -439,7 +439,7 @@ mod test {
         let estimates: Vec<_> = centers
             .quantized
             .iter()
-            .map(|q| qdist.estimated_distance(q))
+            .map(|q| qdist.estimated_distance(q, None))
             .collect();
         let expected_min_ub = estimates
             .iter()

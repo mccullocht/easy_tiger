@@ -658,7 +658,7 @@ impl Searcher {
                 if !self.seen.insert(record_id) {
                     continue; // already seen
                 }
-                let d = dist_fn.estimated_distance(vector);
+                let d = dist_fn.estimated_distance(vector, None);
                 if let Some(t) = trace_state.as_mut() {
                     t.observe_posting(record_id, d);
                 }
@@ -700,11 +700,14 @@ impl Searcher {
             .map(|n| {
                 Ok(Neighbor::new(
                     n.vertex(),
-                    query.distance(unsafe {
-                        raw_cursor
-                            .seek_exact_unsafe(n.vertex())
-                            .expect("raw vector for candidate")?
-                    }),
+                    query.distance(
+                        unsafe {
+                            raw_cursor
+                                .seek_exact_unsafe(n.vertex())
+                                .expect("raw vector for candidate")?
+                        },
+                        None,
+                    ),
                 ))
             })
             .collect::<Result<Vec<_>>>()?;

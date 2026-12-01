@@ -13,8 +13,8 @@ mod x86_64;
 use std::{borrow::Cow, sync::OnceLock};
 
 use crate::{
-    F32VectorCoder, F32VectorDistance, QueryVectorDistance as QueryVectorDistanceT, VectorDistance,
-    VectorSimilarity,
+    CenterAdjustment, F32VectorCoder, F32VectorDistance,
+    QueryVectorDistance as QueryVectorDistanceT, VectorDistance, VectorSimilarity,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -259,7 +259,11 @@ impl<'a, D: F32VectorDistance> QueryVectorDistance<'a, D> {
 }
 
 impl<'a, D: F32VectorDistance> QueryVectorDistanceT for QueryVectorDistance<'a, D> {
-    fn distance(&self, vector: &[u8]) -> f64 {
+    fn distance(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for f32"
+        );
         self.distance_fn
             .distance(bytemuck::cast_slice(self.query.as_ref()), vector)
     }

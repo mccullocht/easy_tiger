@@ -116,7 +116,7 @@ fn print_posting_stats(
                     .unwrap();
                 let block = PostingBlock::new(data, vector_len).unwrap();
                 let dist_fn = posting_coder.query_distance_asymmetric(similarity, centroid);
-                let sum: f64 = block.iter().map(|(_, v)| dist_fn.distance(v)).sum();
+                let sum: f64 = block.iter().map(|(_, v)| dist_fn.distance(v, None)).sum();
                 progress.inc(1);
                 Ok::<_, Error>((centroid_id, sum, block.len()))
             },

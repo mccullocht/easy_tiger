@@ -20,7 +20,8 @@ mod x86_64;
 use std::borrow::Cow;
 
 use super::{
-    F32VectorCoder, QueryVectorDistance, VectorDistance, VectorSimilarity, sanitize_distance,
+    CenterAdjustment, F32VectorCoder, QueryVectorDistance, VectorDistance, VectorSimilarity,
+    sanitize_distance,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -249,7 +250,11 @@ impl<'a> QueryDistance<'a> {
 }
 
 impl QueryVectorDistance for QueryDistance<'_> {
-    fn distance(&self, doc: &[u8]) -> f64 {
+    fn distance(&self, doc: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for i8"
+        );
         let (dnorm, dv) = decode_vector(doc);
         compute_distance(
             self.similarity,

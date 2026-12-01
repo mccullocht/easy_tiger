@@ -492,6 +492,16 @@ impl F32VectorCoding {
         };
         Some(dist)
     }
+
+    /// Return true if this coding supports asymmetric multi-center quantization via
+    /// [`F32VectorCoder::encode_centered_to`] and passing `Some(CenterAdjustment)` to
+    /// [`QueryVectorDistance`].
+    pub fn supports_asymmetric_centering(&self) -> bool {
+        matches!(
+            self,
+            Self::TLVQ1 | Self::TLVQ2 | Self::TLVQ4 | Self::TLVQ8
+        )
+    }
 }
 
 impl FromStr for F32VectorCoding {
@@ -561,6 +571,30 @@ pub trait F32VectorCoder: Send + Sync {
     /// *Panics* if `out.len() < self.byte_len(vector.len())`. Also panics for a
     /// non-finite input; see [`Self::encode`].
     fn encode_to(&self, vector: &[f32], out: &mut [u8]);
+
+    /// Encode `residual = d - c` with centering metadata against `center` and return the encoded
+    /// byte buffer.
+    ///
+    /// See [`Self::encode_centered_to`] for requirements and panic conditions.
+    fn encode_centered(&self, residual: &[f32], center: &[f32]) -> Vec<u8> {
+        let mut out = vec![0; self.byte_len(residual.len())];
+        self.encode_centered_to(residual, center, &mut out);
+        out
+    }
+
+    /// Encode `residual = d - c` and write to `out`, recording the per-document centering term
+    /// against `center` so an uncentered query can score this vector by passing
+    /// `Some(CenterAdjustment)` to [`QueryVectorDistance`].
+    ///
+    /// The encoded byte length is identical to [`Self::encode_to`]. Callers are expected to have
+    /// already computed `residual = d - c` in the same prepared space as `center`.
+    ///
+    /// *Panics* if this codec does not support asymmetric centering (see
+    /// [`F32VectorCoding::supports_asymmetric_centering`]), if `residual.len() != center.len()`,
+    /// if `out.len() < self.byte_len(residual.len())`, or if inputs contain non-finite values.
+    fn encode_centered_to(&self, _residual: &[f32], _center: &[f32], _out: &mut [u8]) {
+        unimplemented!("asymmetric centering is not supported for this vector coding")
+    }
 
     /// Return the number of bytes required to encode a vector of length `dimensions`.
     fn byte_len(&self, dimensions: usize) -> usize;
@@ -637,22 +671,62 @@ pub struct EstimatedDistance {
     pub error: f64,
 }
 
+/// Precomputed query-to-center scalars for scoring documents residual-encoded against a center `c`
+/// (`r = d - c`) using an uncentered query `q`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CenterAdjustment {
+    /// Squared L2 distance `||q - c||^2`.
+    pub l2_dist_sq: f64,
+    /// L2 distance `||q - c||` (cached to avoid `sqrt` per doc in `estimated_distance`).
+    pub l2_dist: f64,
+}
+
+impl CenterAdjustment {
+    /// Compute from prepared `query` and `center` in the same space (rotated, and
+    /// l2-normalized for [`VectorSimilarity::Dot`]). Works for both `Euclidean` and `Dot`,
+    /// including non-unit centroids.
+    pub fn new(query: &[f32], center: &[f32]) -> Self {
+        let l2_dist_sq = float32::EuclideanDistance::get().distance_f32(query, center);
+        Self::from_l2_dist_sq(l2_dist_sq)
+    }
+
+    /// Construct directly when `||q - c||^2` is already known (e.g., from an exact head search;
+    /// for unit-normalized `Dot` centroids, pass `4.0 * head_distance`).
+    pub fn from_l2_dist_sq(l2_dist_sq: f64) -> Self {
+        let l2_dist_sq = l2_dist_sq.max(0.0);
+        Self {
+            l2_dist_sq,
+            l2_dist: l2_dist_sq.sqrt(),
+        }
+    }
+}
+
 /// Compute the distance between a fixed vector provided at creation time and other vectors.
 /// This is often useful in query flows where everything references a specific point.
 pub trait QueryVectorDistance: Send + Sync {
     /// Compute the distance between the bound query vector and `vector`.
     ///
-    /// May panic if `vector` has an unexpected shape.
-    fn distance(&self, vector: &[u8]) -> f64;
+    /// When `center` is `Some`, `vector` must have been encoded with
+    /// [`F32VectorCoder::encode_centered_to`] against the same center `c` used to compute
+    /// `center`, and the bound query must be uncentered.
+    ///
+    /// May panic if `vector` has an unexpected shape, or if `center` is `Some` on a distance
+    /// implementation that does not support asymmetric centering.
+    fn distance(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64;
 
     /// Compute the distance between the bound query vector and `vectors`, writing the results to
-    /// `out`.
+    /// `out`. When `center` is `Some`, all `vectors` must share that center.
     ///
-    /// May panic if `vectors` and `out` are not the same length or if any of the vectors have an
-    /// unexpected shape.
-    fn bulk_distance(&self, vectors: &[&[u8]], out: &mut [f64]) {
+    /// May panic if `vectors` and `out` are not the same length, if any of the vectors have an
+    /// unexpected shape, or if `center` is `Some` on an unsupported distance implementation.
+    fn bulk_distance(
+        &self,
+        vectors: &[&[u8]],
+        center: Option<CenterAdjustment>,
+        out: &mut [f64],
+    ) {
         for (vector, out) in vectors.iter().zip(out.iter_mut()) {
-            *out = self.distance(vector);
+            *out = self.distance(vector, center);
         }
     }
 
@@ -660,9 +734,13 @@ pub trait QueryVectorDistance: Send + Sync {
     ///
     /// Note that not all distance functions will support this so callers should be prepared for the
     /// degenerate case where the error bound is 0.0.
-    fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+    fn estimated_distance(
+        &self,
+        vector: &[u8],
+        center: Option<CenterAdjustment>,
+    ) -> EstimatedDistance {
         EstimatedDistance {
-            distance: self.distance(vector),
+            distance: self.distance(vector, center),
             error: 0.0,
         }
     }
@@ -684,7 +762,11 @@ impl<'a, D: VectorDistance> QuantizedQueryVectorDistance<'a, D> {
 }
 
 impl<'a, D: VectorDistance> QueryVectorDistance for QuantizedQueryVectorDistance<'a, D> {
-    fn distance(&self, vector: &[u8]) -> f64 {
+    fn distance(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for symmetric query distances"
+        );
         self.distance_fn.distance(self.query.as_ref(), vector)
     }
 }
@@ -777,7 +859,7 @@ mod test {
         let f32_dist = f32_dist_fn.distance_f32(&a.rvec, &b.rvec);
 
         let query_dist_fn = format.query_distance_asymmetric(similarity, &a.rvec);
-        let query_dist = query_dist_fn.distance(&b.qvec);
+        let query_dist = query_dist_fn.distance(&b.qvec, None);
 
         assert_float_near!(f32_dist, query_dist, threshold, index);
     }
@@ -911,8 +993,12 @@ mod degenerate_test {
         );
 
         let asym = coding.query_distance_asymmetric(sim, a.to_vec());
-        check_finite(&format!("{label} asym(a->b)"), asym.distance(&eb), angular);
-        let est = asym.estimated_distance(&eb);
+        check_finite(
+            &format!("{label} asym(a->b)"),
+            asym.distance(&eb, None),
+            angular,
+        );
+        let est = asym.estimated_distance(&eb, None);
         check_finite(&format!("{label} asym-est(a->b)"), est.distance, angular);
         assert!(
             est.error.is_finite() && est.error >= 0.0,
@@ -923,7 +1009,11 @@ mod degenerate_test {
         let qsym = coding
             .query_distance_symmetric(sim, ea.clone())
             .expect("supports symmetric distance");
-        check_finite(&format!("{label} qsym(a->b)"), qsym.distance(&eb), angular);
+        check_finite(
+            &format!("{label} qsym(a->b)"),
+            qsym.distance(&eb, None),
+            angular,
+        );
     }
 
     #[test]

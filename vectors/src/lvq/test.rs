@@ -2,7 +2,9 @@ use approx::{AbsDiffEq, abs_diff_eq, assert_abs_diff_eq};
 use rand::{RngExt, SeedableRng, TryRng, rngs::SysRng};
 
 use crate::lvq::{Kernel, PrimaryVectorHeader, TurboPrimaryCoder, VectorStats};
-use crate::{F32VectorCoder, F32VectorCoding, VectorSimilarity, float32::l2_normalize};
+use crate::{
+    CenterAdjustment, F32VectorCoder, F32VectorCoding, VectorSimilarity, float32::l2_normalize,
+};
 
 impl AbsDiffEq for PrimaryVectorHeader {
     type Epsilon = f32;
@@ -13,6 +15,7 @@ impl AbsDiffEq for PrimaryVectorHeader {
 
     fn abs_diff_eq(&self, other: &Self, epsilon: Self::Epsilon) -> bool {
         abs_diff_eq!(self.l2_norm, other.l2_norm, epsilon = epsilon)
+            && abs_diff_eq!(self.c_dot_r_hat, other.c_dot_r_hat, epsilon = epsilon)
             && abs_diff_eq!(self.lower, other.lower, epsilon = epsilon)
             && abs_diff_eq!(self.upper, other.upper, epsilon = epsilon)
             && abs_diff_eq!(
@@ -82,8 +85,9 @@ tlvq_coder_test!(
     tlvq1_coder,
     TurboPrimaryCoder::<1>,
     PrimaryVectorHeader {
-        l2_norm: 2.5226507,
-        perpendicular_error_term: 1.1627843,
+        l2_norm: 2.5234375,
+        c_dot_r_hat: 0.0,
+        perpendicular_error_term: 1.163147,
         parallel_error_term: 0.021774292,
         lower: -0.49560547,
         upper: 0.7055664,
@@ -116,8 +120,9 @@ tlvq_coder_test!(
     tlvq2_coder,
     TurboPrimaryCoder::<2>,
     PrimaryVectorHeader {
-        l2_norm: 2.5226507,
-        perpendicular_error_term: 0.67131084,
+        l2_norm: 2.5234375,
+        c_dot_r_hat: 0.0,
+        perpendicular_error_term: 0.67152023,
         parallel_error_term: 0.0073165894,
         lower: -0.67089844,
         upper: 0.8408203,
@@ -150,8 +155,9 @@ tlvq_coder_test!(
     tlvq4_coder,
     TurboPrimaryCoder::<4>,
     PrimaryVectorHeader {
-        l2_norm: 2.5226507,
-        perpendicular_error_term: 0.118480206,
+        l2_norm: 2.5234375,
+        c_dot_r_hat: 0.0,
+        perpendicular_error_term: 0.11851716,
         parallel_error_term: 0.00030064583,
         lower: -0.9345703,
         upper: 0.91308594,
@@ -184,8 +190,9 @@ tlvq_coder_test!(
     tlvq8_coder,
     TurboPrimaryCoder::<8>,
     PrimaryVectorHeader {
-        l2_norm: 2.5226507,
-        perpendicular_error_term: 0.007866924,
+        l2_norm: 2.5234375,
+        c_dot_r_hat: 0.0,
+        perpendicular_error_term: 0.007869378,
         parallel_error_term: -0.0015544891,
         lower: -0.92089844,
         upper: 0.91308594,
@@ -290,13 +297,13 @@ fn check_lvq_centered_distance(
     let qd = format
         .query_distance_symmetric(sim, enc_a.as_slice())
         .expect("supports symmetric distance")
-        .distance(&enc_b);
+        .distance(&enc_b, None);
     assert_abs_diff_eq!(f32_dist, qd, epsilon = abs_epsilon);
 
     // f32-query vs doc distance
     let qda = format
         .query_distance_asymmetric(sim, a.as_slice())
-        .distance(&enc_b);
+        .distance(&enc_b, None);
     assert_abs_diff_eq!(f32_dist, qda, epsilon = abs_epsilon);
 }
 
@@ -366,7 +373,7 @@ fn fill_vector_decode() {
             );
             let qd = coding
                 .query_distance_asymmetric(sim, vector.clone())
-                .distance(&encoded);
+                .distance(&encoded, None);
             assert!(
                 qd.is_finite(),
                 "{coding} {sim} query distance not finite: {qd}"
@@ -588,6 +595,277 @@ fn tlvq8_encode_roundtrip() {
             assert_eq!(header.component_sum, reheader.component_sum, "{ctx}");
             assert_eq!(codes, recodes, "{ctx}");
             assert_eq!(decoded, coder.decode(&reencoded), "{ctx}");
+        }
+    }
+}
+
+fn gauss_sample(rng: &mut rand_xoshiro::Xoshiro256PlusPlus) -> f32 {
+    let u1 = rng.random_range(f32::EPSILON..1.0f32);
+    let u2 = rng.random_range(0.0..1.0f32);
+    (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+}
+
+fn gauss_vec(rng: &mut rand_xoshiro::Xoshiro256PlusPlus, dim: usize) -> Vec<f32> {
+    (0..dim).map(|_| gauss_sample(rng)).collect()
+}
+
+/// Asymmetric centering (`encode_centered` + uncentered query + `CenterAdjustment`) must agree
+/// with the exact `f32` distance and closely match symmetric centering across all TLVQ bit widths,
+/// similarities, and non-multiple-of-SIMD dimensions (135). Also verifies that two
+/// `encode_centered` docs sharing a center still work with symmetric `distance_symmetric`.
+#[test]
+fn asymmetric_centered_distance_135() {
+    let (vecs, center) = lvq_test_vecs_135();
+    let pairs = [
+        (&vecs[0], &vecs[1]),
+        (&vecs[1], &vecs[2]),
+        (&vecs[0], &vecs[2]),
+    ];
+    for format in [
+        F32VectorCoding::TLVQ1,
+        F32VectorCoding::TLVQ2,
+        F32VectorCoding::TLVQ4,
+        F32VectorCoding::TLVQ8,
+    ] {
+        assert!(format.supports_asymmetric_centering());
+        let coder = format.coder();
+        for (a_raw, b_raw) in pairs {
+            for sim in [VectorSimilarity::Dot, VectorSimilarity::Euclidean] {
+                let (a, b, c) = if sim == VectorSimilarity::Dot {
+                    (
+                        l2_normalize(a_raw).0.into_owned(),
+                        l2_normalize(b_raw).0.into_owned(),
+                        // Scale center to a realistic centroid magnitude for unit vectors.
+                        l2_normalize(&center)
+                            .0
+                            .iter()
+                            .map(|&x| x * 0.5)
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    (a_raw.to_vec(), b_raw.to_vec(), center.clone())
+                };
+
+                let f32_dist = sim.distance_f32().distance_f32(&a, &b);
+
+                let a_res = crate::prepare_vector(&a, None, false, Some(&c));
+                let b_res = crate::prepare_vector(&b, None, false, Some(&c));
+                let enc_a = coder.encode_centered(&a_res, &c);
+                let enc_b = coder.encode_centered(&b_res, &c);
+                assert_eq!(enc_b.len(), coder.byte_len(b.len()));
+
+                let residual_norm = |orig: &[f32], enc: &[u8]| -> f64 {
+                    let decoded = coder.decode(enc);
+                    orig.iter()
+                        .zip(decoded.iter())
+                        .map(|(o, d)| (*o - *d) as f64 * (*o - *d) as f64)
+                        .sum::<f64>()
+                        .sqrt()
+                };
+                let eb = residual_norm(&b_res, &enc_b);
+                let q_minus_c_norm = CenterAdjustment::new(&a, &c).l2_dist;
+                // Bound accounts for doc residual error dotted with (q - c) plus query quantization
+                // and f16 header rounding.
+                let abs_epsilon = 2.5 * eb * q_minus_c_norm + 0.05 * (1.0 + f32_dist);
+
+                let adj = CenterAdjustment::new(&a, &c);
+                let qd = format.query_distance_asymmetric(sim, a.as_slice());
+                let asym_centered = qd.distance(&enc_b, Some(adj));
+                assert_abs_diff_eq!(f32_dist, asym_centered, epsilon = abs_epsilon);
+
+                // bulk_distance with Some(adj) must match single-vector distance bit-for-bit.
+                let mut bulk = [0.0; 2];
+                qd.bulk_distance(&[&enc_a, &enc_b], Some(adj), &mut bulk);
+                assert_eq!(bulk[0], qd.distance(&enc_a, Some(adj)));
+                assert_eq!(bulk[1], asym_centered);
+
+                // Symmetric doc-doc distance between two centered docs sharing a center must still
+                // match f32_dist (uses `l2_norm`, ignores `c_dot_r_hat`).
+                let ea = residual_norm(&a_res, &enc_a);
+                let sym_eps = (ea + eb) * (ea + eb + 2.0 * f32_dist.abs().sqrt()) + 0.05;
+                let sym = format
+                    .distance_symmetric(sim)
+                    .expect("supports symmetric distance")
+                    .distance(&enc_a, &enc_b);
+                assert_abs_diff_eq!(f32_dist, sym, epsilon = sym_eps);
+            }
+        }
+    }
+}
+
+/// When `q == c`, `adj.l2_dist_sq == 0` and `<q, r_hat> == <c, r_hat>`, so the estimated squared
+/// L2 distance collapses to `||r||^2` (modulo query quantization and `f16` rounding).
+#[test]
+fn asymmetric_centered_query_equals_center() {
+    let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0x9ec0_0001);
+    const DIM: usize = 256;
+    let center = l2_normalize(gauss_vec(&mut rng, DIM)).0.into_owned();
+    let doc = l2_normalize(
+        center
+            .iter()
+            .zip(gauss_vec(&mut rng, DIM))
+            .map(|(&c, n)| c + 0.4 * n)
+            .collect::<Vec<_>>(),
+    )
+    .0
+    .into_owned();
+    let res = crate::prepare_vector(&doc, None, false, Some(&center));
+    let exact_l2: f64 = res.iter().map(|&x| (x as f64).powi(2)).sum();
+    let adj = CenterAdjustment::new(&center, &center);
+    assert_eq!(adj.l2_dist_sq, 0.0);
+    assert_eq!(adj.l2_dist, 0.0);
+
+    for (format, tol) in [
+        (F32VectorCoding::TLVQ1, 0.04),
+        (F32VectorCoding::TLVQ2, 0.01),
+        (F32VectorCoding::TLVQ4, 0.005),
+        (F32VectorCoding::TLVQ8, 0.005),
+    ] {
+        let enc = format.coder().encode_centered(&res, &center);
+        for sim in [VectorSimilarity::Dot, VectorSimilarity::Euclidean] {
+            let expected = if sim.angular() {
+                0.25 * exact_l2
+            } else {
+                exact_l2
+            };
+            let qd = format.query_distance_asymmetric(sim, center.as_slice());
+            let est = qd.estimated_distance(&enc, Some(adj));
+            assert_abs_diff_eq!(est.distance, expected, epsilon = tol);
+            // With q == c, doc_error == 0; only the small query quantization error remains.
+            assert!(
+                est.error.is_finite() && est.error >= 0.0,
+                "{format} {sim}: bad error bound {est:?}"
+            );
+        }
+    }
+}
+
+/// Verify that asymmetric centering achieves calibrated Z=3 error-bound coverage and strictly
+/// tighter error bounds than uncentered encoding on clustered embeddings.
+#[test]
+fn asymmetric_centered_error_bounds_and_calibration() {
+    let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0xce47_e200);
+    const DIM: usize = 256;
+    const TRIALS: usize = 512;
+
+    // Shared mean direction representing a cluster centroid.
+    let dot_center: Vec<f32> = l2_normalize(gauss_vec(&mut rng, DIM))
+        .0
+        .iter()
+        .map(|&x| x * 0.85)
+        .collect();
+    let l2_center: Vec<f32> = gauss_vec(&mut rng, DIM).into_iter().map(|x| x * 0.5).collect();
+
+    for format in [
+        F32VectorCoding::TLVQ1,
+        F32VectorCoding::TLVQ2,
+        F32VectorCoding::TLVQ4,
+        F32VectorCoding::TLVQ8,
+    ] {
+        let coder = format.coder();
+        for sim in [VectorSimilarity::Dot, VectorSimilarity::Euclidean] {
+            let center = if sim.angular() {
+                &dot_center
+            } else {
+                &l2_center
+            };
+            let mut covered = 0usize;
+            let mut centered_err_sum = 0.0f64;
+            let mut uncentered_err_sum = 0.0f64;
+            let mut mae_centered = 0.0f64;
+            let mut mae_uncentered = 0.0f64;
+
+            for _ in 0..TRIALS {
+                let sample_vec = |rng: &mut rand_xoshiro::Xoshiro256PlusPlus| {
+                    let v: Vec<f32> = center
+                        .iter()
+                        .zip(gauss_vec(rng, DIM))
+                        .map(|(&c, n)| c + 0.03 * n)
+                        .collect();
+                    if sim.angular() {
+                        l2_normalize(v).0.into_owned()
+                    } else {
+                        v
+                    }
+                };
+                let q = sample_vec(&mut rng);
+                let d = sample_vec(&mut rng);
+                let exact = sim.distance_f32().distance_f32(&q, &d);
+
+                let d_res = crate::prepare_vector(&d, None, false, Some(center));
+                let enc_centered = coder.encode_centered(&d_res, center);
+                let enc_uncentered = coder.encode(&d);
+
+                let qd = format.query_distance_asymmetric(sim, q.as_slice());
+                let adj = CenterAdjustment::new(&q, center);
+                let est_c = qd.estimated_distance(&enc_centered, Some(adj));
+                let est_u = qd.estimated_distance(&enc_uncentered, None);
+
+                assert!(est_c.distance.is_finite() && est_c.error.is_finite());
+                if (exact - est_c.distance).abs() <= 3.0 * est_c.error + 5e-4 {
+                    covered += 1;
+                }
+                centered_err_sum += est_c.error;
+                uncentered_err_sum += est_u.error;
+                mae_centered += (exact - est_c.distance).abs();
+                mae_uncentered += (exact - est_u.distance).abs();
+            }
+
+            let coverage = covered as f64 / TRIALS as f64;
+            let mean_err_c = centered_err_sum / TRIALS as f64;
+            let mean_err_u = uncentered_err_sum / TRIALS as f64;
+            mae_centered /= TRIALS as f64;
+            mae_uncentered /= TRIALS as f64;
+
+            assert!(
+                coverage > 0.94,
+                "{format} {sim}: Z=3 coverage {coverage:.3} too low (mae_c={mae_centered:.5}, mean_err_c={mean_err_c:.5})"
+            );
+            assert!(
+                mean_err_c < mean_err_u * 0.6,
+                "{format} {sim}: expected centered error bound ({mean_err_c:.5}) << uncentered ({mean_err_u:.5})"
+            );
+            assert!(
+                mae_centered < mae_uncentered,
+                "{format} {sim}: expected centered MAE ({mae_centered:.5}) < uncentered ({mae_uncentered:.5})"
+            );
+        }
+    }
+}
+
+/// Degenerate inputs (zero residual `d == c`, zero center, constant vectors) must produce finite
+/// distances and non-negative finite error bounds under asymmetric centering.
+#[test]
+fn asymmetric_centered_degenerate_inputs() {
+    const DIM: usize = 128;
+    let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0xdec0_0002);
+    let unit = l2_normalize(gauss_vec(&mut rng, DIM)).0.into_owned();
+    let zero = vec![0.0f32; DIM];
+    let constant = vec![0.25f32; DIM];
+
+    for format in [
+        F32VectorCoding::TLVQ1,
+        F32VectorCoding::TLVQ2,
+        F32VectorCoding::TLVQ4,
+        F32VectorCoding::TLVQ8,
+    ] {
+        let coder = format.coder();
+        for (label, res, center, query) in [
+            ("zero_residual", &zero, &unit, &unit),
+            ("zero_center", &unit, &zero, &unit),
+            ("all_zero", &zero, &zero, &zero),
+            ("const_residual", &constant, &unit, &unit),
+        ] {
+            let enc = coder.encode_centered(res, center);
+            let adj = CenterAdjustment::new(query, center);
+            for sim in [VectorSimilarity::Dot, VectorSimilarity::Euclidean] {
+                let qd = format.query_distance_asymmetric(sim, query.as_slice());
+                let est = qd.estimated_distance(&enc, Some(adj));
+                assert!(
+                    est.distance.is_finite() && est.error.is_finite() && est.error >= 0.0,
+                    "{format} {sim} {label}: bad estimate {est:?}"
+                );
+            }
         }
     }
 }

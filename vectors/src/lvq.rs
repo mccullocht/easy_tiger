@@ -21,8 +21,8 @@ use std::{
 use half::f16;
 
 use crate::{
-    EstimatedDistance, F32VectorCoder, QueryVectorDistance, VectorDistance, VectorSimilarity,
-    packing,
+    CenterAdjustment, EstimatedDistance, F32VectorCoder, QueryVectorDistance, VectorDistance,
+    VectorSimilarity, packing,
 };
 
 const SUPPORTED_PRIMARY_BITS: [usize; 4] = [1, 2, 4, 8];
@@ -152,6 +152,17 @@ fn optimize_interval(k: Kernel, vector: &[f32], stats: &VectorStats, bits: usize
     (f16::from_f32(lower).to_f32(), f16::from_f32(upper).to_f32())
 }
 
+/// Convert a squared L2 distance into the final score for `similarity`.
+#[inline]
+fn distance_from_l2(similarity: VectorSimilarity, l2_dist: f64) -> f64 {
+    let d = match similarity {
+        VectorSimilarity::Euclidean => l2_dist.max(0.0),
+        // Normalize angular distance into a value in [0,1] where lower is closer.
+        VectorSimilarity::Dot => (0.25 * l2_dist).clamp(0.0, 1.0),
+    };
+    crate::sanitize_distance(d, similarity.angular())
+}
+
 /// Transform the unnormalized dot product of two vectors into an appropriate distance for the
 /// similarity function.
 fn distance_from_dot_unnormalized(
@@ -160,12 +171,7 @@ fn distance_from_dot_unnormalized(
     l2_norms_sq: (f32, f32),
 ) -> f32 {
     let l2_dist = l2_norms_sq.0 + l2_norms_sq.1 - (2.0 * dot_unnormalized);
-    let d = match similarity {
-        VectorSimilarity::Euclidean => l2_dist.max(0.0),
-        // Normalize angular distance into a value in [0,1] where lower is closer.
-        VectorSimilarity::Dot => (0.25 * l2_dist).clamp(0.0, 1.0),
-    };
-    crate::sanitize_distance(d as f64, similarity.angular()) as f32
+    distance_from_l2(similarity, l2_dist as f64) as f32
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -188,9 +194,14 @@ impl ErrorBoundTerms {
         }
     }
 
-    fn error_bound<const B: usize>(&self, vector: &TurboPrimaryVector<B>) -> f32 {
+    fn error_bound<const B: usize>(
+        &self,
+        vector: &TurboPrimaryVector<B>,
+        center: Option<CenterAdjustment>,
+    ) -> f32 {
+        let query_norm = center.map_or(self.l2_norm, |adj| adj.l2_dist as f32);
         let query_error = self.perpendicular_error_term * vector.l2_norm;
-        let doc_error = vector.perpendicular_error_term * self.l2_norm;
+        let doc_error = vector.perpendicular_error_term * query_norm;
         let bound = (query_error.powi(2) + doc_error.powi(2)).sqrt() * self.mult;
         if bound.is_finite() {
             bound.max(0.0)
@@ -212,6 +223,9 @@ struct PrimaryVectorHeader {
     /// This is used to compute euclidean and angular distance and the statistical bound on
     /// estimated distance. For angular similarity this is the norm of the centered unit vector.
     l2_norm: f32,
+    /// Inner product of the centering vector `c` and the effective dequantized residual `r_hat`
+    /// (`0.0` when encoded without asymmetric centering metadata).
+    c_dot_r_hat: f32,
     /// The L2 norm of the residual vector (v - dequantize(quantize(v))).
     /// This term can be used to compute a statistical bound on the estimated distance.
     perpendicular_error_term: f32,
@@ -234,21 +248,20 @@ struct PrimaryVectorHeader {
 impl PrimaryVectorHeader {
     /// Length of the encoded header in bytes.
     ///
-    /// Stores 6 values -- 4 16-bit values and 2 32-bit values.
-    /// * l2_norm (f32)
+    /// Stores 7 values -- 1 32-bit value and 6 16-bit values (16 bytes total):
     /// * component_sum (u32)
-    /// * perpendicular_error_term (f16)
+    /// * l2_norm (f16)
+    /// * c_dot_r_hat (f16)
+    /// * perpendicular_error_term / l2_norm (f16)
     /// * parallel_error_term (f16)
     /// * lower (f16)
     /// * upper (f16)
-    ///
-    /// The first term is stored as 32 bits as it is combined directly into the final distance.
-    const LEN: usize =
-        std::mem::size_of::<f32>() + std::mem::size_of::<u32>() + std::mem::size_of::<f16>() * 4;
+    const LEN: usize = std::mem::size_of::<u32>() + std::mem::size_of::<f16>() * 6;
 
     fn new(stats: VectorStats) -> Self {
         Self {
             l2_norm: stats.l2_norm_sq.sqrt(),
+            c_dot_r_hat: 0.0,
             component_sum: 0,
             perpendicular_error_term: 0.0,
             parallel_error_term: 0.0,
@@ -270,20 +283,25 @@ impl PrimaryVectorHeader {
         } else {
             0.0
         };
-        let h16_values =
-            [perp_ratio, self.parallel_error_term, self.lower, self.upper].map(f16::from_f32);
+        let h16_values = [
+            self.l2_norm,
+            self.c_dot_r_hat,
+            perp_ratio,
+            self.parallel_error_term,
+            self.lower,
+            self.upper,
+        ]
+        .map(f16::from_f32);
         // Persisting a non-finite header would permanently corrupt the index. Check the f16 values
         // that are actually stored, since a finite f32 can overflow when narrowed.
         assert!(
-            self.l2_norm.is_finite() && h16_values.iter().all(|v| v.is_finite()),
+            h16_values.iter().all(|v| v.is_finite()),
             "non-finite LVQ header: {self:?}"
         );
 
-        let h32 = header_bytes[..8].as_chunks_mut::<4>().0;
-        h32[0] = self.l2_norm.to_le_bytes();
-        h32[1] = self.component_sum.to_le_bytes();
+        header_bytes[..4].copy_from_slice(&self.component_sum.to_le_bytes());
 
-        let h16 = header_bytes[8..16].as_chunks_mut::<2>().0;
+        let h16 = header_bytes[4..16].as_chunks_mut::<2>().0;
         for (out, v) in h16.iter_mut().zip(h16_values) {
             *out = v.to_le_bytes();
         }
@@ -292,17 +310,18 @@ impl PrimaryVectorHeader {
     #[inline]
     fn deserialize(raw: &[u8]) -> Option<(Self, &[u8])> {
         let (header_bytes, vector_bytes) = raw.split_at_checked(Self::LEN)?;
-        let h32 = header_bytes[..8].as_chunks::<4>().0;
-        let h16 = header_bytes[8..16].as_chunks::<2>().0;
-        let l2_norm = f32::from_le_bytes(h32[0]);
+        let component_sum = u32::from_le_bytes(header_bytes[..4].try_into().unwrap());
+        let h16 = header_bytes[4..16].as_chunks::<2>().0;
+        let l2_norm = f16::from_le_bytes(h16[0]).to_f32();
         Some((
             Self {
                 l2_norm,
-                component_sum: u32::from_le_bytes(h32[1]),
-                perpendicular_error_term: f16::from_le_bytes(h16[0]).to_f32() * l2_norm,
-                parallel_error_term: f16::from_le_bytes(h16[1]).to_f32(),
-                lower: f16::from_le_bytes(h16[2]).to_f32(),
-                upper: f16::from_le_bytes(h16[3]).to_f32(),
+                c_dot_r_hat: f16::from_le_bytes(h16[1]).to_f32(),
+                component_sum,
+                perpendicular_error_term: f16::from_le_bytes(h16[2]).to_f32() * l2_norm,
+                parallel_error_term: f16::from_le_bytes(h16[3]).to_f32(),
+                lower: f16::from_le_bytes(h16[4]).to_f32(),
+                upper: f16::from_le_bytes(h16[5]).to_f32(),
             },
             vector_bytes,
         ))
@@ -424,6 +443,7 @@ fn correct_dot_uint(dot: u32, dim: usize, a: &VectorDecodeTerms, b: &VectorDecod
 struct TurboPrimaryVector<'a, const B: usize> {
     rep: EncodedVector<'a>,
     l2_norm: f32,
+    c_dot_r_hat: f32,
     perpendicular_error_term: f32,
 }
 
@@ -436,6 +456,7 @@ impl<'a, const B: usize> TurboPrimaryVector<'a, B> {
                 data: vector_bytes,
             },
             l2_norm: header.l2_norm,
+            c_dot_r_hat: header.c_dot_r_hat,
             perpendicular_error_term: header.perpendicular_error_term,
         })
     }
@@ -452,11 +473,13 @@ impl<'a, const B: usize> TurboPrimaryVector<'a, B> {
             Self {
                 rep: headv,
                 l2_norm: self.l2_norm,
+                c_dot_r_hat: self.c_dot_r_hat,
                 perpendicular_error_term: self.perpendicular_error_term,
             },
             Self {
                 rep: tailv,
                 l2_norm: self.l2_norm,
+                c_dot_r_hat: self.c_dot_r_hat,
                 perpendicular_error_term: self.perpendicular_error_term,
             },
         )
@@ -551,6 +574,28 @@ impl<const B: usize> F32VectorCoder for TurboPrimaryCoder<B> {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
         let (header_bytes, vector_bytes) = PrimaryVectorHeader::split_output_buf(out).unwrap();
         let header = Self::encode_parts_to(self.k, vector, vector_bytes);
+        header.serialize(header_bytes);
+    }
+
+    fn encode_centered_to(&self, residual: &[f32], center: &[f32], out: &mut [u8]) {
+        assert_eq!(
+            residual.len(),
+            center.len(),
+            "residual length ({}) must match center length ({})",
+            residual.len(),
+            center.len()
+        );
+        crate::assert_finite_vector(center);
+        let (header_bytes, vector_bytes) = PrimaryVectorHeader::split_output_buf(out).unwrap();
+        let mut header = Self::encode_parts_to(self.k, residual, vector_bytes);
+        let terms = VectorDecodeTerms::from_primary::<B>(header);
+        let c_dot_r_raw: f64 = center
+            .iter()
+            .zip(packing::TurboUnpacker::<B>::new(vector_bytes))
+            .map(|(&c, q)| (c as f64) * ((q as f32).mul_add(terms.delta, terms.lower) as f64))
+            .sum();
+        let p_r = f16::from_f32(header.parallel_error_term).to_f32() as f64;
+        header.c_dot_r_hat = (c_dot_r_raw * (1.0 + p_r)) as f32;
         header.serialize(header_bytes);
     }
 
@@ -655,13 +700,17 @@ impl<const B: usize> TurboPrimaryQueryDistance<B> {
     }
 
     #[inline(always)]
-    fn distance_internal_raw(&self, vector: &[u8]) -> f64 {
+    fn distance_internal_raw(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
         let vector = TurboPrimaryVector::<B>::new(vector).expect("valid primary vector");
-        self.distance_internal(&vector)
+        self.distance_internal(&vector, center)
     }
 
     #[inline(always)]
-    fn distance_internal(&self, vector: &TurboPrimaryVector<B>) -> f64 {
+    fn distance_internal(
+        &self,
+        vector: &TurboPrimaryVector<B>,
+        center: Option<CenterAdjustment>,
+    ) -> f64 {
         let uint8_dot = match self.k {
             Kernel::Scalar => scalar::primary_query8_dot_unnormalized::<B>(&self.query, vector),
             #[cfg(target_arch = "aarch64")]
@@ -672,31 +721,48 @@ impl<const B: usize> TurboPrimaryQueryDistance<B> {
             },
         };
         let dot = correct_dot_uint(uint8_dot, self.query.len(), &self.terms, &vector.rep.terms);
-        distance_from_dot_unnormalized(
-            self.similarity,
-            dot,
-            (self.l2_norm_sq, vector.l2_norm.powi(2)),
-        )
-        .into()
+        if let Some(adj) = center {
+            let l2_dist = adj.l2_dist_sq
+                + (vector.l2_norm as f64).powi(2)
+                + 2.0 * (vector.c_dot_r_hat as f64)
+                - 2.0 * (dot as f64);
+            distance_from_l2(self.similarity, l2_dist)
+        } else {
+            distance_from_dot_unnormalized(
+                self.similarity,
+                dot,
+                (self.l2_norm_sq, vector.l2_norm.powi(2)),
+            )
+            .into()
+        }
     }
 }
 
 impl<const B: usize> QueryVectorDistance for TurboPrimaryQueryDistance<B> {
-    fn distance(&self, vector: &[u8]) -> f64 {
-        self.distance_internal_raw(vector)
+    fn distance(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        self.distance_internal_raw(vector, center)
     }
 
-    fn bulk_distance(&self, vectors: &[&[u8]], out: &mut [f64]) {
+    fn bulk_distance(
+        &self,
+        vectors: &[&[u8]],
+        center: Option<CenterAdjustment>,
+        out: &mut [f64],
+    ) {
         for (vector, out) in vectors.iter().zip(out.iter_mut()) {
-            *out = self.distance_internal_raw(vector);
+            *out = self.distance_internal_raw(vector, center);
         }
     }
 
     // TODO: add tests for this. Right now it is not accurate enough to write good tests.
-    fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+    fn estimated_distance(
+        &self,
+        vector: &[u8],
+        center: Option<CenterAdjustment>,
+    ) -> EstimatedDistance {
         let vector = TurboPrimaryVector::<B>::new(vector).expect("valid primary vector");
-        let distance = self.distance_internal(&vector);
-        let error = self.error_terms.error_bound(&vector).into();
+        let distance = self.distance_internal(&vector, center);
+        let error = self.error_terms.error_bound(&vector, center).into();
         EstimatedDistance { distance, error }
     }
 }
@@ -735,13 +801,17 @@ impl TurboPrimaryQueryDistance1 {
     }
 
     #[inline(always)]
-    fn distance_internal_raw(&self, vector: &[u8]) -> f64 {
+    fn distance_internal_raw(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
         let vector = TurboPrimaryVector::<1>::new(vector).expect("valid primary vector");
-        self.distance_internal(&vector)
+        self.distance_internal(&vector, center)
     }
 
     #[inline(always)]
-    fn distance_internal(&self, vector: &TurboPrimaryVector<1>) -> f64 {
+    fn distance_internal(
+        &self,
+        vector: &TurboPrimaryVector<1>,
+        center: Option<CenterAdjustment>,
+    ) -> f64 {
         let uint8_dot = match self.k {
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => aarch64::query4_doc1_bitplane_dot(&self.query, vector.rep.data),
@@ -757,31 +827,48 @@ impl TurboPrimaryQueryDistance1 {
             &self.terms,
             &vector.rep.terms,
         );
-        distance_from_dot_unnormalized(
-            self.similarity,
-            dot,
-            (self.l2_norm_sq, vector.l2_norm.powi(2)),
-        )
-        .into()
+        if let Some(adj) = center {
+            let l2_dist = adj.l2_dist_sq
+                + (vector.l2_norm as f64).powi(2)
+                + 2.0 * (vector.c_dot_r_hat as f64)
+                - 2.0 * (dot as f64);
+            distance_from_l2(self.similarity, l2_dist)
+        } else {
+            distance_from_dot_unnormalized(
+                self.similarity,
+                dot,
+                (self.l2_norm_sq, vector.l2_norm.powi(2)),
+            )
+            .into()
+        }
     }
 }
 
 impl QueryVectorDistance for TurboPrimaryQueryDistance1 {
-    fn distance(&self, vector: &[u8]) -> f64 {
-        self.distance_internal_raw(vector)
+    fn distance(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        self.distance_internal_raw(vector, center)
     }
 
-    fn bulk_distance(&self, vectors: &[&[u8]], out: &mut [f64]) {
+    fn bulk_distance(
+        &self,
+        vectors: &[&[u8]],
+        center: Option<CenterAdjustment>,
+        out: &mut [f64],
+    ) {
         for (vector, out) in vectors.iter().zip(out.iter_mut()) {
-            *out = self.distance_internal_raw(vector);
+            *out = self.distance_internal_raw(vector, center);
         }
     }
 
     // TODO: add tests for this. Right now it is not accurate enough to write good tests.
-    fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+    fn estimated_distance(
+        &self,
+        vector: &[u8],
+        center: Option<CenterAdjustment>,
+    ) -> EstimatedDistance {
         let vector = TurboPrimaryVector::<1>::new(vector).expect("valid primary vector");
-        let distance = self.distance_internal(&vector);
-        let error = self.error_terms.error_bound(&vector).into();
+        let distance = self.distance_internal(&vector, center);
+        let error = self.error_terms.error_bound(&vector, center).into();
         EstimatedDistance { distance, error }
     }
 }

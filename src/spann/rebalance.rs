@@ -470,8 +470,8 @@ mod parallel {
                         .to_vec();
                     let source_distfn = encoded_centroid_distance(txn_idx, &old_source_vector);
                     let coder = index.new_posting_coder();
-                    if source_distfn.distance(&coder.encode(&centroids[1]))
-                        < source_distfn.distance(&coder.encode(&centroids[0]))
+                    if source_distfn.distance(&coder.encode(&centroids[1]), None)
+                        < source_distfn.distance(&coder.encode(&centroids[0]), None)
                     {
                         let c0 = centroids[0].to_vec();
                         centroids.swap_remove(0);
@@ -666,9 +666,9 @@ mod parallel {
                             let postings = block
                                 .iter()
                                 .map(|(id, v)| {
-                                    let s_dist = s_distfn.distance(v);
-                                    let t0_dist = t0_distfn.distance(v);
-                                    let t1_dist = t1_distfn.distance(v);
+                                    let s_dist = s_distfn.distance(v, None);
+                                    let t0_dist = t0_distfn.distance(v, None);
+                                    let t1_dist = t1_distfn.distance(v, None);
                                     let target = if s_dist < t0_dist && s_dist < t1_dist {
                                         Target::Query(v.to_vec())
                                     } else if t0_dist < t1_dist {
@@ -921,10 +921,10 @@ mod parallel {
                             let closest_target = targets
                                 .iter()
                                 .zip(targets_distfn.iter())
-                                .map(|(c, d)| (*c, d.distance(v)))
+                                .map(|(c, d)| (*c, d.distance(v, None)))
                                 .min_by(|a, b| a.1.total_cmp(&b.1))
                                 .unwrap();
-                            if closest_target.1 < nearby_distfn.distance(v) {
+                            if closest_target.1 < nearby_distfn.distance(v, None) {
                                 Some(PostingMove {
                                     record_id: *id,
                                     source: *nearby,

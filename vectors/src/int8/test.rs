@@ -437,10 +437,18 @@ fn query_distance_matches_distance() {
             let expected = dist.distance(&ea, &eb);
 
             let borrowed = QueryDistance::new(similarity, Cow::Borrowed(&ea));
-            assert_eq!(borrowed.distance(&eb), expected, "{similarity} dim={dim}");
+            assert_eq!(
+                borrowed.distance(&eb, None),
+                expected,
+                "{similarity} dim={dim}"
+            );
 
             let owned = QueryDistance::new(similarity, Cow::Owned(ea.clone()));
-            assert_eq!(owned.distance(&eb), expected, "{similarity} dim={dim}");
+            assert_eq!(
+                owned.distance(&eb, None),
+                expected,
+                "{similarity} dim={dim}"
+            );
         }
     }
 }
@@ -457,8 +465,8 @@ fn query_distance_simd() {
                     let scalar = query_distance_with_kernel(Kernel::Scalar, similarity, &ea);
                     let accel = query_distance_with_kernel(k, similarity, &ea);
                     assert_eq!(
-                        accel.distance(&eb),
-                        scalar.distance(&eb),
+                        accel.distance(&eb, None),
+                        scalar.distance(&eb, None),
                         "k={k:?} {similarity} len={len} {name}"
                     );
                 }
@@ -513,7 +521,7 @@ fn coding_distances() {
             let query = F32VectorCoding::I8
                 .query_distance_symmetric(similarity, ea.as_slice())
                 .expect("supports symmetric distance");
-            assert_eq!(query.distance(&eb), expected, "{similarity}");
+            assert_eq!(query.distance(&eb, None), expected, "{similarity}");
 
             assert!(
                 (expected - ref_distance(similarity, &a, &b)).abs()

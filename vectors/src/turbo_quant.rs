@@ -13,7 +13,9 @@ use std::borrow::Cow;
 
 use crate::codebooks::{Codebook, Codebook1};
 use crate::packing::{TurboPacker, TurboUnpacker};
-use crate::{F32VectorCoder, QueryVectorDistance, VectorSimilarity, float32, rabitq};
+use crate::{
+    CenterAdjustment, F32VectorCoder, QueryVectorDistance, VectorSimilarity, float32, rabitq,
+};
 
 pub struct MSECoder<const B: usize, C: 'static> {
     codebook: &'static C,
@@ -135,7 +137,11 @@ impl<const B: usize, C: Codebook> MSEQueryDistance<B, C> {
 }
 
 impl<const B: usize, C: Codebook> QueryVectorDistance for MSEQueryDistance<B, C> {
-    fn distance(&self, encoded: &[u8]) -> f64 {
+    fn distance(&self, encoded: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for TurboQuant"
+        );
         let norm = f32::from_le_bytes(encoded[..4].try_into().unwrap());
         let bits = &encoded[4..];
         // dot estimates A·⟨q̂, db̂⟩ where A = E[Q(z)·z] < 1 for MSE-optimal codebooks.
@@ -270,7 +276,11 @@ impl MSE1QueryDistance {
 }
 
 impl QueryVectorDistance for MSE1QueryDistance {
-    fn distance(&self, encoded: &[u8]) -> f64 {
+    fn distance(&self, encoded: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for TurboQuant"
+        );
         let (norm, negative, bits) = MSE1Coder::split(encoded);
         // Query4::dot() treats each doc component as ±1/√D; scale to ±c/√D.
         let dot = self.centroid * self.query.dot(negative, bits) as f32;
@@ -347,7 +357,7 @@ mod tests {
                 fn euclidean_self_distance() {
                     let encoded = coder().encode(&TEST_VECTOR);
                     let dist =
-                        query_distance(VectorSimilarity::Euclidean).distance(&encoded) as f32;
+                        query_distance(VectorSimilarity::Euclidean).distance(&encoded, None) as f32;
                     let norm_sq: f32 = TEST_VECTOR.iter().map(|x| x * x).sum();
                     // Allow tolerance scaling with quantization error; even at 1-bit the
                     // self-distance should be well under half the squared norm.
@@ -361,7 +371,7 @@ mod tests {
                 #[test]
                 fn dot_self_distance() {
                     let encoded = coder().encode(&TEST_VECTOR);
-                    let dist = query_distance(VectorSimilarity::Dot).distance(&encoded);
+                    let dist = query_distance(VectorSimilarity::Dot).distance(&encoded, None);
                     assert!(dist < 0.1, "dot self-distance {dist} too large");
                 }
 
@@ -377,8 +387,8 @@ mod tests {
 
                     for similarity in VectorSimilarity::all() {
                         let qd = query_distance(similarity);
-                        let near_dist = qd.distance(&near_enc);
-                        let far_dist = qd.distance(&far_enc);
+                        let near_dist = qd.distance(&near_enc, None);
+                        let far_dist = qd.distance(&far_enc, None);
                         assert!(
                             near_dist < far_dist,
                             "{similarity:?}: near_dist={near_dist} should be < far_dist={far_dist}"
@@ -442,7 +452,7 @@ mod tests {
                         prepare_vector(q, None, false, Some(&center)),
                     );
                     let encoded = coder.encode(&prepare_vector(d, None, false, Some(&center)));
-                    let actual = qd.distance(&encoded);
+                    let actual = qd.distance(&encoded, None);
                     assert!(
                         (actual - expected).abs() < 0.05,
                         "{coding}: actual={actual} expected={expected}"
@@ -509,7 +519,7 @@ mod tests {
 
                 let qd = MSE1QueryDistance::new(VectorSimilarity::Dot, q.into(), &CODEBOOK1);
                 let expected = dot.mul_add(-0.5, 0.5) as f64;
-                assert_abs_diff_eq!(qd.distance(&encoded), expected, epsilon = 0.01);
+                assert_abs_diff_eq!(qd.distance(&encoded, None), expected, epsilon = 0.01);
             }
         }
     }

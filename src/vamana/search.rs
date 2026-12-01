@@ -115,7 +115,7 @@ impl TraceState {
                         .get(id)
                         .transpose()?
                         .map(|v| VertexTrace::Unseen {
-                            distance: nav_query.distance(v),
+                            distance: nav_query.distance(v, None),
                         })
                         .unwrap_or(VertexTrace::NotFound),
                 })
@@ -472,7 +472,7 @@ impl GraphSearcher {
                 // Silently skip any initial candidate that cannot be found in the graph.
                 _ => continue,
             };
-            let neighbor = Neighbor::new(vertex, nav_query.distance(vector));
+            let neighbor = Neighbor::new(vertex, nav_query.distance(vector, None));
             if let Some(t) = trace.as_deref_mut() {
                 t.observe_neighbor(neighbor);
             }
@@ -500,7 +500,7 @@ impl GraphSearcher {
             r.distance = rerank_vectors
                 .get(vertex)
                 .expect("row exists")
-                .map(|rv| rerank_query.distance(rv))?;
+                .map(|rv| rerank_query.distance(rv, None))?;
         }
         results.sort_unstable();
         Ok(())
@@ -550,7 +550,7 @@ impl GraphSearcher {
                     self.skipped += 1;
                     continue;
                 };
-                let neighbor = Neighbor::new(edge, nav_query.distance(vec));
+                let neighbor = Neighbor::new(edge, nav_query.distance(vec, None));
                 if let Some(t) = trace.as_mut() {
                     t.observe_neighbor(neighbor);
                 }
@@ -1050,10 +1050,10 @@ mod test {
                     .unwrap()
             ),
             vec![
-                Neighbor::new(1, 0.06813),
-                Neighbor::new(4, 0.06813),
-                Neighbor::new(16, 0.06813),
-                Neighbor::new(64, 0.06813),
+                Neighbor::new(1, 0.06812),
+                Neighbor::new(4, 0.06812),
+                Neighbor::new(16, 0.06812),
+                Neighbor::new(64, 0.06812),
             ]
         );
     }
@@ -1098,10 +1098,10 @@ mod test {
                     .unwrap()
             ),
             vec![
-                Neighbor::new(1, 0.06813),
-                Neighbor::new(4, 0.06813),
-                Neighbor::new(16, 0.06813),
-                Neighbor::new(64, 0.06813),
+                Neighbor::new(1, 0.06812),
+                Neighbor::new(4, 0.06812),
+                Neighbor::new(16, 0.06812),
+                Neighbor::new(64, 0.06812),
             ]
         );
     }

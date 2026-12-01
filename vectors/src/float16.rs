@@ -8,7 +8,9 @@ use std::{borrow::Cow, sync::OnceLock};
 
 use half::f16;
 
-use crate::{F16VectorDistance, F32VectorCoder, QueryVectorDistance, VectorDistance};
+use crate::{
+    CenterAdjustment, F16VectorDistance, F32VectorCoder, QueryVectorDistance, VectorDistance,
+};
 
 #[derive(Debug, Copy, Clone)]
 enum Kernel {
@@ -166,7 +168,11 @@ impl<'a> DotProductQueryDistance<'a> {
 }
 
 impl QueryVectorDistance for DotProductQueryDistance<'_> {
-    fn distance(&self, vector: &[u8]) -> f64 {
+    fn distance(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for f16"
+        );
         let dot = self.dot(vector) as f64;
         let d = (-dot + 1.0) / 2.0;
         crate::sanitize_distance(d, true)
@@ -244,7 +250,11 @@ impl<'a> EuclideanQueryDistance<'a> {
 }
 
 impl QueryVectorDistance for EuclideanQueryDistance<'_> {
-    fn distance(&self, vector: &[u8]) -> f64 {
+    fn distance(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for f16"
+        );
         let d: f64 = self.l2(vector).into();
         crate::sanitize_distance(d, false)
     }
@@ -273,7 +283,7 @@ mod tests {
 
             let direct = f16_dist.distance_f32_f16(&a, &b_f16);
             let via_query = EuclideanQueryDistance::new(Cow::Borrowed(&a))
-                .distance(bytemuck::cast_slice(&b_f16));
+                .distance(bytemuck::cast_slice(&b_f16), None);
             let via_f32 = f32_dist.distance_f32(&a, &b_f32);
 
             assert_relative_eq!(direct, via_query, epsilon = 1e-12);

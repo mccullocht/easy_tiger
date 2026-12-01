@@ -17,7 +17,7 @@ mod x86_64;
 use std::borrow::Cow;
 
 use crate::{
-    EstimatedDistance, F32VectorCoder, QueryVectorDistance, VectorSimilarity,
+    CenterAdjustment, EstimatedDistance, F32VectorCoder, QueryVectorDistance, VectorSimilarity,
     codebooks::{CODEBOOK4, Codebook},
     float32::{self, l2_norm},
 };
@@ -362,11 +362,23 @@ impl QueryDistance1 {
 }
 
 impl QueryVectorDistance for QueryDistance1 {
-    fn distance(&self, vector: &[u8]) -> f64 {
+    fn distance(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for RSLM"
+        );
         self.0.distance(vector)
     }
 
-    fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+    fn estimated_distance(
+        &self,
+        vector: &[u8],
+        center: Option<CenterAdjustment>,
+    ) -> EstimatedDistance {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for RSLM"
+        );
         self.0.estimated_distance(vector)
     }
 }
@@ -552,11 +564,23 @@ impl QueryDistance2 {
 }
 
 impl QueryVectorDistance for QueryDistance2 {
-    fn distance(&self, vector: &[u8]) -> f64 {
+    fn distance(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for RSLM"
+        );
         self.0.distance(vector)
     }
 
-    fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+    fn estimated_distance(
+        &self,
+        vector: &[u8],
+        center: Option<CenterAdjustment>,
+    ) -> EstimatedDistance {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for RSLM"
+        );
         self.0.estimated_distance(vector)
     }
 }
@@ -812,12 +836,24 @@ impl QueryDistance4 {
 }
 
 impl QueryVectorDistance for QueryDistance4 {
-    fn distance(&self, vector: &[u8]) -> f64 {
+    fn distance(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for RSLM"
+        );
         let (hdr, v) = Header::decode(vector);
         self.distance_with_header(hdr, v)
     }
 
-    fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+    fn estimated_distance(
+        &self,
+        vector: &[u8],
+        center: Option<CenterAdjustment>,
+    ) -> EstimatedDistance {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for RSLM"
+        );
         let (hdr, v) = Header::decode(vector);
         let error = self.error_mult as f64 * hdr.perp_error as f64;
         EstimatedDistance {
@@ -1066,10 +1102,10 @@ mod test {
 
             let self_dist = F32VectorCoding::RSLM1A
                 .query_distance_asymmetric(VectorSimilarity::Dot, v.as_slice())
-                .distance(&encoded);
+                .distance(&encoded, None);
             let opp_dist = F32VectorCoding::RSLM1A
                 .query_distance_asymmetric(VectorSimilarity::Dot, neg_v.as_slice())
-                .distance(&encoded);
+                .distance(&encoded, None);
 
             assert!(
                 self_dist.is_finite() && (0.0..=1.0).contains(&self_dist),
@@ -1119,7 +1155,7 @@ mod test {
                         })
                         .collect();
                     let cand = prepare_vector(cand_raw, None, true, None);
-                    let d = qd.distance(&coder.encode(&cand));
+                    let d = qd.distance(&coder.encode(&cand), None);
                     assert!(
                         d.is_finite() && (0.0..=1.0).contains(&d),
                         "trial={trial} rho={rho}: distance {d} out of [0, 1]"
@@ -1158,7 +1194,7 @@ mod test {
                 let encoded = coder.encode(&d);
                 let est = F32VectorCoding::RSLM1A
                     .query_distance_asymmetric(VectorSimilarity::Dot, q.as_slice())
-                    .distance(&encoded);
+                    .distance(&encoded, None);
 
                 assert!(
                     est.is_finite() && (0.0..=1.0).contains(&est),
@@ -1205,7 +1241,7 @@ mod test {
 
                 let encoded = coder.encode(&d);
                 let qd = QueryDistance1::new(VectorSimilarity::Dot, q.as_slice().into());
-                let est = qd.distance(&encoded);
+                let est = qd.distance(&encoded, None);
 
                 assert!(
                     est.is_finite() && (0.0..=1.0).contains(&est),
@@ -1239,10 +1275,10 @@ mod test {
         let doc_refs: Vec<&[u8]> = docs.iter().map(Vec::as_slice).collect();
 
         let mut bulk = vec![0.0f64; docs.len()];
-        qd.bulk_distance(&doc_refs, &mut bulk);
+        qd.bulk_distance(&doc_refs, None, &mut bulk);
 
         for (i, (doc, &got)) in doc_refs.iter().zip(bulk.iter()).enumerate() {
-            assert_eq!(got, qd.distance(doc), "doc index {i}");
+            assert_eq!(got, qd.distance(doc, None), "doc index {i}");
         }
     }
 
@@ -1258,7 +1294,7 @@ mod test {
             let encoded = coder.encode(&v);
             let dist = F32VectorCoding::RSLM1A
                 .query_distance_asymmetric(VectorSimilarity::Euclidean, v.as_slice())
-                .distance(&encoded);
+                .distance(&encoded, None);
 
             assert!(dist.is_finite(), "trial={trial}: non-finite {dist}");
             assert!(
@@ -1291,7 +1327,7 @@ mod test {
                             x + sigma * z
                         })
                         .collect();
-                    let d = qd.distance(&coder.encode(&cand));
+                    let d = qd.distance(&coder.encode(&cand), None);
                     assert!(d.is_finite(), "trial={trial} sigma={sigma}: {d}");
                     d
                 })
@@ -1331,7 +1367,7 @@ mod test {
                 let encoded = coder.encode(&d);
                 let est = F32VectorCoding::RSLM1A
                     .query_distance_asymmetric(VectorSimilarity::Euclidean, q.as_slice())
-                    .distance(&encoded);
+                    .distance(&encoded, None);
                 assert!(est.is_finite(), "dim={dim} trial={trial}: non-finite {est}");
 
                 // Normalize error by 2‖q‖‖d‖ so errors are comparable across magnitudes.
@@ -1376,10 +1412,10 @@ mod test {
         let doc_refs: Vec<&[u8]> = docs.iter().map(Vec::as_slice).collect();
 
         let mut bulk = vec![0.0f64; docs.len()];
-        qd.bulk_distance(&doc_refs, &mut bulk);
+        qd.bulk_distance(&doc_refs, None, &mut bulk);
 
         for (i, (doc, &got)) in doc_refs.iter().zip(bulk.iter()).enumerate() {
-            assert_eq!(got, qd.distance(doc), "doc index {i}");
+            assert_eq!(got, qd.distance(doc, None), "doc index {i}");
         }
     }
 
@@ -1412,7 +1448,7 @@ mod test {
 
             let est = F32VectorCoding::RSLM1A
                 .query_distance_asymmetric(VectorSimilarity::Dot, q_centered.as_slice())
-                .distance(&coder.encode(&d_centered));
+                .distance(&coder.encode(&d_centered), None);
             assert!(
                 est.is_finite() && (0.0..=1.0).contains(&est),
                 "trial={trial}: centered dot est={est} out of [0, 1]"
@@ -1464,7 +1500,7 @@ mod test {
             let d_centered = prepare_vector(&d, None, false, Some(&center));
             let est = F32VectorCoding::RSLM1A
                 .query_distance_asymmetric(VectorSimilarity::Euclidean, q_centered.as_slice())
-                .distance(&coder.encode(&d_centered));
+                .distance(&coder.encode(&d_centered), None);
 
             assert!(
                 est.is_finite(),
@@ -1516,8 +1552,8 @@ mod test {
                     let encoded = coder.encode(&d);
                     let qd = coding.query_distance_asymmetric(sim, q.as_slice());
 
-                    let dist = qd.distance(&encoded);
-                    let est = qd.estimated_distance(&encoded);
+                    let dist = qd.distance(&encoded, None);
+                    let est = qd.estimated_distance(&encoded, None);
                     assert_eq!(est.distance, dist, "{coding} {sim:?} trial={trial}");
                     assert!(
                         est.error.is_finite() && est.error > 0.0,
@@ -1720,10 +1756,10 @@ mod test {
 
                 let self_dist = F32VectorCoding::RSLM2A
                     .query_distance_asymmetric(VectorSimilarity::Dot, v.as_slice())
-                    .distance(&encoded);
+                    .distance(&encoded, None);
                 let opp_dist = F32VectorCoding::RSLM2A
                     .query_distance_asymmetric(VectorSimilarity::Dot, neg_v.as_slice())
-                    .distance(&encoded);
+                    .distance(&encoded, None);
 
                 assert!(
                     self_dist.is_finite() && (0.0..=1.0).contains(&self_dist),
@@ -1770,7 +1806,7 @@ mod test {
                             })
                             .collect();
                         let cand = prepare_vector(cand_raw, None, true, None);
-                        let d = qd.distance(&coder.encode(&cand));
+                        let d = qd.distance(&coder.encode(&cand), None);
                         assert!(
                             d.is_finite() && (0.0..=1.0).contains(&d),
                             "trial={trial} rho={rho}: distance {d} out of [0, 1]"
@@ -1810,10 +1846,10 @@ mod test {
 
                     let est = F32VectorCoding::RSLM2A
                         .query_distance_asymmetric(VectorSimilarity::Dot, q.as_slice())
-                        .distance(&coder2.encode(&d));
+                        .distance(&coder2.encode(&d), None);
                     let est_1a = F32VectorCoding::RSLM1A
                         .query_distance_asymmetric(VectorSimilarity::Dot, q.as_slice())
-                        .distance(&coder1.encode(&d));
+                        .distance(&coder1.encode(&d), None);
 
                     assert!(
                         est.is_finite() && (0.0..=1.0).contains(&est),
@@ -1866,7 +1902,7 @@ mod test {
 
                     let encoded = coder.encode(&d);
                     let qd = QueryDistance2::new(VectorSimilarity::Dot, q.as_slice().into());
-                    let est = qd.distance(&encoded);
+                    let est = qd.distance(&encoded, None);
 
                     assert!(
                         est.is_finite() && (0.0..=1.0).contains(&est),
@@ -1896,7 +1932,7 @@ mod test {
                 let encoded = coder.encode(&v);
                 let dist = F32VectorCoding::RSLM2A
                     .query_distance_asymmetric(VectorSimilarity::Euclidean, v.as_slice())
-                    .distance(&encoded);
+                    .distance(&encoded, None);
 
                 assert!(dist.is_finite(), "trial={trial}: non-finite {dist}");
                 assert!(
@@ -1928,7 +1964,7 @@ mod test {
                                 x + sigma * z
                             })
                             .collect();
-                        let d = qd.distance(&coder.encode(&cand));
+                        let d = qd.distance(&coder.encode(&cand), None);
                         assert!(d.is_finite(), "trial={trial} sigma={sigma}: {d}");
                         d
                     })
@@ -1968,7 +2004,7 @@ mod test {
                     let encoded = coder.encode(&d);
                     let est = F32VectorCoding::RSLM2A
                         .query_distance_asymmetric(VectorSimilarity::Euclidean, q.as_slice())
-                        .distance(&encoded);
+                        .distance(&encoded, None);
                     assert!(est.is_finite(), "dim={dim} trial={trial}: non-finite {est}");
 
                     let scale = 2.0 * q_mag as f64 * d_mag as f64;
@@ -2021,7 +2057,7 @@ mod test {
                 let d_c = prepare_vector(&d, None, false, Some(&dot_center));
                 let est = F32VectorCoding::RSLM2A
                     .query_distance_asymmetric(VectorSimilarity::Dot, q_c.as_slice())
-                    .distance(&coder.encode(&d_c));
+                    .distance(&coder.encode(&d_c), None);
 
                 assert!(
                     est.is_finite() && (0.0..=1.0).contains(&est),
@@ -2066,7 +2102,7 @@ mod test {
                 let d_c = prepare_vector(&d, None, false, Some(&l2_center));
                 let est = F32VectorCoding::RSLM2A
                     .query_distance_asymmetric(VectorSimilarity::Euclidean, q_c.as_slice())
-                    .distance(&coder.encode(&d_c));
+                    .distance(&coder.encode(&d_c), None);
                 assert!(
                     est.is_finite(),
                     "trial={trial}: non-finite centered l2 {est}"
@@ -2107,10 +2143,10 @@ mod test {
                 let doc_refs: Vec<&[u8]> = docs.iter().map(Vec::as_slice).collect();
 
                 let mut bulk = vec![0.0f64; docs.len()];
-                qd.bulk_distance(&doc_refs, &mut bulk);
+                qd.bulk_distance(&doc_refs, None, &mut bulk);
 
                 for (i, (doc, &got)) in doc_refs.iter().zip(bulk.iter()).enumerate() {
-                    assert_eq!(got, qd.distance(doc), "{sim:?} doc index {i}");
+                    assert_eq!(got, qd.distance(doc, None), "{sim:?} doc index {i}");
                 }
             }
         }
@@ -2261,13 +2297,13 @@ mod test {
                     let default_qd = QueryDistance4::new(sim, q.as_slice().into());
 
                     assert_eq!(
-                        default_qd.distance(&encoded),
-                        scalar.distance(&encoded),
+                        default_qd.distance(&encoded, None),
+                        scalar.distance(&encoded, None),
                         "{sim:?} dim={dim}"
                     );
                     assert_eq!(
-                        default_qd.estimated_distance(&encoded),
-                        scalar.estimated_distance(&encoded),
+                        default_qd.estimated_distance(&encoded, None),
+                        scalar.estimated_distance(&encoded, None),
                         "{sim:?} dim={dim}"
                     );
                 }
@@ -2287,10 +2323,10 @@ mod test {
 
                 let self_dist = F32VectorCoding::RSLM4A
                     .query_distance_asymmetric(VectorSimilarity::Dot, v.as_slice())
-                    .distance(&encoded);
+                    .distance(&encoded, None);
                 let opp_dist = F32VectorCoding::RSLM4A
                     .query_distance_asymmetric(VectorSimilarity::Dot, neg_v.as_slice())
-                    .distance(&encoded);
+                    .distance(&encoded, None);
 
                 assert!(
                     self_dist.is_finite() && (0.0..=1.0).contains(&self_dist),
@@ -2334,10 +2370,10 @@ mod test {
 
                     let est = F32VectorCoding::RSLM4A
                         .query_distance_asymmetric(VectorSimilarity::Dot, q.as_slice())
-                        .distance(&coder4.encode(&d));
+                        .distance(&coder4.encode(&d), None);
                     let est_2a = F32VectorCoding::RSLM2A
                         .query_distance_asymmetric(VectorSimilarity::Dot, q.as_slice())
-                        .distance(&coder2.encode(&d));
+                        .distance(&coder2.encode(&d), None);
 
                     assert!(
                         est.is_finite() && (0.0..=1.0).contains(&est),
@@ -2398,7 +2434,7 @@ mod test {
                     let exact = exact_fn.distance_f32(&q, &d);
                     let est = F32VectorCoding::RSLM4A
                         .query_distance_asymmetric(VectorSimilarity::Euclidean, q.as_slice())
-                        .distance(&coder.encode(&d));
+                        .distance(&coder.encode(&d), None);
                     assert!(est.is_finite(), "dim={dim} trial={trial}: non-finite {est}");
 
                     let scale = 2.0 * q_mag as f64 * d_mag as f64;
@@ -2451,7 +2487,7 @@ mod test {
                 let d_c = prepare_vector(&d, None, false, Some(&dot_center));
                 let est = F32VectorCoding::RSLM4A
                     .query_distance_asymmetric(VectorSimilarity::Dot, q_c.as_slice())
-                    .distance(&coder.encode(&d_c));
+                    .distance(&coder.encode(&d_c), None);
 
                 assert!(
                     est.is_finite() && (0.0..=1.0).contains(&est),
@@ -2496,7 +2532,7 @@ mod test {
                 let d_c = prepare_vector(&d, None, false, Some(&l2_center));
                 let est = F32VectorCoding::RSLM4A
                     .query_distance_asymmetric(VectorSimilarity::Euclidean, q_c.as_slice())
-                    .distance(&coder.encode(&d_c));
+                    .distance(&coder.encode(&d_c), None);
                 assert!(
                     est.is_finite(),
                     "trial={trial}: non-finite centered l2 {est}"
@@ -2537,8 +2573,8 @@ mod test {
                     let encoded = coder.encode(&d);
                     let qd = F32VectorCoding::RSLM4A.query_distance_asymmetric(sim, q.as_slice());
 
-                    let est = qd.estimated_distance(&encoded);
-                    assert_eq!(est.distance, qd.distance(&encoded), "{sim:?} trial={trial}");
+                    let est = qd.estimated_distance(&encoded, None);
+                    assert_eq!(est.distance, qd.distance(&encoded, None), "{sim:?} trial={trial}");
                     assert!(
                         est.error.is_finite() && est.error > 0.0,
                         "{sim:?} trial={trial}: bad error bound {}",
@@ -2601,10 +2637,10 @@ mod test {
                 let doc_refs: Vec<&[u8]> = docs.iter().map(Vec::as_slice).collect();
 
                 let mut bulk = vec![0.0f64; docs.len()];
-                qd.bulk_distance(&doc_refs, &mut bulk);
+                qd.bulk_distance(&doc_refs, None, &mut bulk);
 
                 for (i, (doc, &got)) in doc_refs.iter().zip(bulk.iter()).enumerate() {
-                    assert_eq!(got, qd.distance(doc), "{sim:?} doc index {i}");
+                    assert_eq!(got, qd.distance(doc, None), "{sim:?} doc index {i}");
                 }
             }
         }

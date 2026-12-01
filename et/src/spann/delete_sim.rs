@@ -451,7 +451,7 @@ fn diagnose_missing(
                     Some(Err(e)) => return Err(e.into()),
                     None => continue,
                 };
-                let dist = query_distance.distance(encoded);
+                let dist = query_distance.distance(encoded, None);
                 if best.is_none_or(|(_, bd)| dist < bd) {
                     best = Some((centroid_id, dist));
                 }

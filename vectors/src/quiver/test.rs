@@ -209,8 +209,8 @@ fn symmetric_query_distance_matches_scalar_512() {
         let accelerated = new_symmetric_query_distance(Cow::Borrowed(query.as_slice()));
         let scalar = new_scalar_symmetric_query_distance(Cow::Borrowed(query.as_slice()));
         assert_eq!(
-            accelerated.distance(&doc),
-            scalar.distance(&doc),
+            accelerated.distance(&doc, None),
+            scalar.distance(&doc, None),
             "trial {trial}"
         );
     }
@@ -226,8 +226,8 @@ fn symmetric_query_distance_matches_scalar_tail_dimensions() {
         let accelerated = new_symmetric_query_distance(Cow::Borrowed(query.as_slice()));
         let scalar = new_scalar_symmetric_query_distance(Cow::Borrowed(query.as_slice()));
         assert_eq!(
-            accelerated.distance(&doc),
-            scalar.distance(&doc),
+            accelerated.distance(&doc, None),
+            scalar.distance(&doc, None),
             "trial {trial} dimensions {dimensions}"
         );
     }
@@ -244,8 +244,8 @@ fn asymmetric_distance_matches_scalar_512() {
         let accelerated = new_asymmetric_distance(&query);
         let scalar = new_scalar_asymmetric_distance(&query);
         assert_eq!(
-            accelerated.distance(&doc),
-            scalar.distance(&doc),
+            accelerated.distance(&doc, None),
+            scalar.distance(&doc, None),
             "trial {trial}"
         );
     }
@@ -261,8 +261,8 @@ fn asymmetric_distance_matches_scalar_tail_dimensions() {
         let accelerated = new_asymmetric_distance(&query);
         let scalar = new_scalar_asymmetric_distance(&query);
         assert_eq!(
-            accelerated.distance(&doc),
-            scalar.distance(&doc),
+            accelerated.distance(&doc, None),
+            scalar.distance(&doc, None),
             "trial {trial} dimensions {dimensions}"
         );
     }
@@ -286,8 +286,8 @@ fn asymmetric_distance_handles_simd_chunk_boundary_tails() {
             let accelerated = new_asymmetric_distance(&query);
             let scalar = new_scalar_asymmetric_distance(&query);
             assert_eq!(
-                accelerated.distance(&doc),
-                scalar.distance(&doc),
+                accelerated.distance(&doc, None),
+                scalar.distance(&doc, None),
                 "dimensions {dimensions}"
             );
         }
@@ -357,12 +357,12 @@ fn degenerate_inputs_are_finite() {
         );
 
         // degenerate as the asymmetric query, and as the doc
-        let ad = new_asymmetric_distance(v).distance(&en);
+        let ad = new_asymmetric_distance(v).distance(&en, None);
         assert!(ad.is_finite(), "{name}: asymmetric distance (query) {ad}");
-        let ad = new_asymmetric_distance(&normal).distance(&encoded);
+        let ad = new_asymmetric_distance(&normal).distance(&encoded, None);
         assert!(ad.is_finite(), "{name}: asymmetric distance (doc) {ad}");
 
-        let qd = new_symmetric_query_distance(Cow::Owned(encoded.clone())).distance(&en);
+        let qd = new_symmetric_query_distance(Cow::Owned(encoded.clone())).distance(&en, None);
         assert!(qd.is_finite(), "{name}: symmetric query distance {qd}");
     }
 }

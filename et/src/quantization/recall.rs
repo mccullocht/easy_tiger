@@ -7,7 +7,10 @@ use half::slice::HalfFloatSliceExt;
 use memmap2::Mmap;
 use rayon::prelude::*;
 use tdigests::TDigest;
-use vectors::{F32VectorCoding, VectorSimilarity, f16};
+use vectors::{
+    CenterAdjustment, EstimatedDistance, F32VectorCoding, QueryVectorDistance, VectorSimilarity,
+    f16,
+};
 
 use super::centers::CentersArgs;
 
@@ -93,26 +96,64 @@ pub fn recall(
 
     let coder = args.format.coder();
     let num_centers = centers.as_ref().map_or(1, |cs| cs.len());
+    let use_asymmetric_centering =
+        centers.is_some() && !args.quantize_query && args.format.supports_asymmetric_centering();
+
+    enum QueryScorer {
+        PerCenter(Vec<Box<dyn QueryVectorDistance>>),
+        Asymmetric {
+            scorer: Box<dyn QueryVectorDistance>,
+            adjustments: Vec<CenterAdjustment>,
+        },
+    }
+
+    impl QueryScorer {
+        #[inline]
+        fn estimated_distance(&self, doc: &[u8], center_idx: usize) -> EstimatedDistance {
+            match self {
+                Self::PerCenter(scorers) => scorers[center_idx].estimated_distance(doc, None),
+                Self::Asymmetric {
+                    scorer,
+                    adjustments,
+                } => scorer.estimated_distance(doc, Some(adjustments[center_idx])),
+            }
+        }
+    }
 
     let query_scorers = (0..query_limit)
         .into_par_iter()
         .map(|i| {
             let query =
                 vectors::prepare_vector_from_f16(&query_vectors[i], rotator.as_ref(), false, None);
-            (0..num_centers)
-                .map(|ci| {
-                    let center = centers.as_ref().map(|cs| cs[ci].as_ref());
-                    let query = vectors::prepare_vector(&query, None, false, center);
-                    if args.quantize_query {
-                        args.format
-                            .query_distance_symmetric(args.similarity, coder.encode(&query))
-                            .expect("supports symmetric distance")
-                    } else {
-                        args.format
-                            .query_distance_asymmetric(args.similarity, query)
-                    }
-                })
-                .collect::<Vec<_>>()
+            if use_asymmetric_centering {
+                let cs = centers.as_ref().unwrap();
+                let adjustments = (0..cs.len())
+                    .map(|ci| CenterAdjustment::new(&query, &cs[ci]))
+                    .collect();
+                let scorer = args
+                    .format
+                    .query_distance_asymmetric(args.similarity, query);
+                QueryScorer::Asymmetric {
+                    scorer,
+                    adjustments,
+                }
+            } else {
+                let scorers = (0..num_centers)
+                    .map(|ci| {
+                        let center = centers.as_ref().map(|cs| cs[ci].as_ref());
+                        let query = vectors::prepare_vector(&query, None, false, center);
+                        if args.quantize_query {
+                            args.format
+                                .query_distance_symmetric(args.similarity, coder.encode(&query))
+                                .expect("supports symmetric distance")
+                        } else {
+                            args.format
+                                .query_distance_asymmetric(args.similarity, query)
+                        }
+                    })
+                    .collect();
+                QueryScorer::PerCenter(scorers)
+            }
         })
         .collect::<Vec<_>>();
 
@@ -166,7 +207,11 @@ pub fn recall(
                         false,
                         Some(&cs[center_idx]),
                     );
-                    coder.encode_to(&scratch.prepared, out);
+                    if use_asymmetric_centering {
+                        coder.encode_centered_to(&scratch.prepared, &cs[center_idx], out);
+                    } else {
+                        coder.encode_to(&scratch.prepared, out);
+                    }
                     center_idx
                 } else {
                     coder.encode_to(&scratch.doc_f32, out);
@@ -186,7 +231,7 @@ pub fn recall(
                 for doc in &scratch.docs {
                     let bytes =
                         &scratch.encoded_docs[doc.slot * encoded_len..(doc.slot + 1) * encoded_len];
-                    let mut estimate = s[doc.center_idx].estimated_distance(bytes);
+                    let mut estimate = s.estimated_distance(bytes, doc.center_idx);
                     estimate.error *= args.z_score;
                     top_k.add_estimate(doc.id, estimate);
                 }

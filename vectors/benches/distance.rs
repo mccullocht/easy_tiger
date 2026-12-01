@@ -102,7 +102,7 @@ pub fn float16_benchmarks(c: &mut Criterion) {
 
         let query_dist = F32VectorCoding::F16.query_distance_asymmetric(sim, &a);
         group.bench_function(&format!("query/{sim}"), |b| {
-            b.iter(|| std::hint::black_box(query_dist.distance(&y)))
+            b.iter(|| std::hint::black_box(query_dist.distance(&y, None)))
         });
     }
     drop(group);
@@ -141,7 +141,7 @@ pub fn float16_benchmarks(c: &mut Criterion) {
         group.bench_function(&format!("query/{sim}"), |b| {
             b.iter(|| {
                 std::hint::black_box({
-                    query_dist.bulk_distance(&bulk_docs, &mut bulk_out);
+                    query_dist.bulk_distance(&bulk_docs, None, &mut bulk_out);
                     bulk_out[0]
                 })
             })
@@ -183,7 +183,7 @@ pub fn quantized_normalized_benchmarks(c: &mut Criterion) {
 
         let query_dist = encoding.query_distance_asymmetric(sim, &a);
         group.bench_function(&format!("query/{sim}"), |b| {
-            b.iter(|| std::hint::black_box(query_dist.distance(&y)))
+            b.iter(|| std::hint::black_box(query_dist.distance(&y, None)))
         });
         drop(group);
 
@@ -210,7 +210,7 @@ pub fn quantized_normalized_benchmarks(c: &mut Criterion) {
         group.bench_function(&format!("query/{sim}"), |b| {
             b.iter(|| {
                 std::hint::black_box({
-                    query_dist.bulk_distance(&bulk_docs, &mut bulk_out);
+                    query_dist.bulk_distance(&bulk_docs, None, &mut bulk_out);
                     bulk_out[0]
                 })
             })
@@ -245,7 +245,7 @@ fn turbo_quant_benchmarks(c: &mut Criterion) {
                 bytes: y.len() as u64,
             });
             group.bench_function(format!("query/{sim}"), |b| {
-                b.iter(|| std::hint::black_box(query_dist.distance(&y)))
+                b.iter(|| std::hint::black_box(query_dist.distance(&y, None)))
             });
             drop(group);
 
@@ -263,7 +263,7 @@ fn turbo_quant_benchmarks(c: &mut Criterion) {
             group.bench_function(format!("query/{sim}"), |b| {
                 b.iter(|| {
                     std::hint::black_box({
-                        query_dist.bulk_distance(&bulk_docs, &mut bulk_out);
+                        query_dist.bulk_distance(&bulk_docs, None, &mut bulk_out);
                         bulk_out[0]
                     })
                 })
@@ -298,7 +298,7 @@ fn int8_benchmarks(c: &mut Criterion) {
             .query_distance_symmetric(sim, x.as_slice())
             .expect("supports symmetric distance");
         group.bench_function(format!("query/{sim}"), |b| {
-            b.iter(|| std::hint::black_box(query_dist.distance(&y)))
+            b.iter(|| std::hint::black_box(query_dist.distance(&y, None)))
         });
     }
     drop(group);
@@ -333,7 +333,7 @@ fn int8_benchmarks(c: &mut Criterion) {
         group.bench_function(format!("query/{sim}"), |b| {
             b.iter(|| {
                 std::hint::black_box({
-                    query_dist.bulk_distance(&bulk_docs, &mut bulk_out);
+                    query_dist.bulk_distance(&bulk_docs, None, &mut bulk_out);
                     bulk_out[0]
                 })
             })
@@ -367,7 +367,7 @@ fn rslm_benchmarks(c: &mut Criterion) {
                 bytes: y.len() as u64,
             });
             group.bench_function(format!("query/{sim}"), |b| {
-                b.iter(|| std::hint::black_box(query_dist.distance(&y)))
+                b.iter(|| std::hint::black_box(query_dist.distance(&y, None)))
             });
             drop(group);
 
@@ -385,7 +385,7 @@ fn rslm_benchmarks(c: &mut Criterion) {
             group.bench_function(format!("query/{sim}"), |b| {
                 b.iter(|| {
                     std::hint::black_box({
-                        query_dist.bulk_distance(&bulk_docs, &mut bulk_out);
+                        query_dist.bulk_distance(&bulk_docs, None, &mut bulk_out);
                         bulk_out[0]
                     })
                 })

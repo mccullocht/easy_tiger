@@ -8,7 +8,7 @@ mod test;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
-use crate::{F32VectorCoder, QueryVectorDistance, VectorDistance};
+use crate::{CenterAdjustment, F32VectorCoder, QueryVectorDistance, VectorDistance};
 use std::borrow::Cow;
 
 /// Encapsulates operations that we may choose to accelerate using platform-specific intrinsics.
@@ -171,7 +171,11 @@ impl<'q, K: Kernel> SymmetricalQueryDistance<'q, K> {
 }
 
 impl<K: Kernel> QueryVectorDistance for SymmetricalQueryDistance<'_, K> {
-    fn distance(&self, vector: &[u8]) -> f64 {
+    fn distance(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for QuIVer"
+        );
         self.dist.distance(self.query.as_ref(), vector)
     }
 }
@@ -211,7 +215,11 @@ impl<K: Kernel> QueryDistance<K> {
 }
 
 impl<K: Kernel> QueryVectorDistance for QueryDistance<K> {
-    fn distance(&self, vector: &[u8]) -> f64 {
+    fn distance(&self, vector: &[u8], center: Option<CenterAdjustment>) -> f64 {
+        assert!(
+            center.is_none(),
+            "asymmetric centering is not supported for QuIVer"
+        );
         // Read strong/weak value and encode as i8
         let (header, vector) = Header::split_and_decode(vector);
         let strong = quantize_i8(header.strong, self.scale);

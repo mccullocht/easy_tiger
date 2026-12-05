@@ -266,40 +266,35 @@ impl PrimaryStatsAccumulator {
 
 #[target_feature(enable = "dotprod")]
 #[inline]
-unsafe fn encode_i8_bytes_neon(vector: &[i8], out: &mut [u8]) -> (u32, u64) {
+unsafe fn encode_i8_bytes_neon(vector: &[i8], out: &mut [u8]) -> (u32, u32) {
     assert_eq!(vector.len(), out.len());
-    let mut component_sum = 0u32;
-    let mut l2_norm_sq = 0u64;
+    let len16 = vector.len() & !15;
     let sign_mask = vdupq_n_u8(0x80);
     let ones = vdupq_n_u8(1);
+    let mut sum_acc = vdupq_n_u32(0);
+    let mut sq_acc = vdupq_n_s32(0);
 
-    // Chunk at 65_536 elements so each i32 lane of sq_acc stays <= 2^28 and their horizontal sum
-    // stays <= 2^30 < i32::MAX.
-    for (vc, oc) in vector.chunks(65_536).zip(out.chunks_mut(65_536)) {
-        let len16 = vc.len() & !15;
-        let mut sum_acc = vdupq_n_u32(0);
-        let mut sq_acc = vdupq_n_s32(0);
-        for i in (0..len16).step_by(16) {
-            let x = vld1q_s8(vc.as_ptr().add(i));
-            let q = veorq_u8(vreinterpretq_u8_s8(x), sign_mask);
-            vst1q_u8(oc.as_mut_ptr().add(i), q);
-            sum_acc = vdotq_u32(sum_acc, q, ones);
-            sq_acc = vdotq_s32(sq_acc, x, x);
-        }
-        component_sum += vaddvq_u32(sum_acc);
-        l2_norm_sq += vaddvq_s32(sq_acc) as u64;
+    for i in (0..len16).step_by(16) {
+        let x = vld1q_s8(vector.as_ptr().add(i));
+        let q = veorq_u8(vreinterpretq_u8_s8(x), sign_mask);
+        vst1q_u8(out.as_mut_ptr().add(i), q);
+        sum_acc = vdotq_u32(sum_acc, q, ones);
+        sq_acc = vdotq_s32(sq_acc, x, x);
+    }
 
-        if len16 < vc.len() {
-            let (tsum, tsq) = scalar::encode_i8_bytes(&vc[len16..], &mut oc[len16..]);
-            component_sum += tsum;
-            l2_norm_sq += tsq;
-        }
+    let mut component_sum = vaddvq_u32(sum_acc);
+    let mut l2_norm_sq = vaddvq_s32(sq_acc) as u32;
+
+    if len16 < vector.len() {
+        let (tsum, tsq) = scalar::encode_i8_bytes(&vector[len16..], &mut out[len16..]);
+        component_sum += tsum;
+        l2_norm_sq += tsq;
     }
 
     (component_sum, l2_norm_sq)
 }
 
-pub fn encode_i8_bytes(vector: &[i8], out: &mut [u8]) -> (u32, u64) {
+pub fn encode_i8_bytes(vector: &[i8], out: &mut [u8]) -> (u32, u32) {
     unsafe { encode_i8_bytes_neon(vector, out) }
 }
 

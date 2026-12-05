@@ -369,7 +369,7 @@ pub unsafe fn primary_decode_avx512<const B: usize>(
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
 #[inline]
-pub unsafe fn encode_i8_bytes_avx512(vector: &[i8], out: &mut [u8]) -> (u32, u64) {
+pub unsafe fn encode_i8_bytes_avx512(vector: &[i8], out: &mut [u8]) -> (u32, u32) {
     super::scalar::encode_i8_bytes(vector, out)
 }
 

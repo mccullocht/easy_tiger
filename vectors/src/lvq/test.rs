@@ -1,4 +1,4 @@
-use approx::{AbsDiffEq, abs_diff_eq, assert_abs_diff_eq};
+use approx::{AbsDiffEq, abs_diff_eq, assert_abs_diff_eq, assert_relative_eq};
 use rand::{RngExt, SeedableRng, TryRng, rngs::SysRng};
 
 use crate::lvq::{
@@ -61,6 +61,52 @@ fn vector_stats_simd() {
     let scalar_stats = VectorStats::new(super::Kernel::Scalar, TEST_VECTOR.as_ref());
     for k in Kernel::accelerated() {
         assert_abs_diff_eq!(scalar_stats, VectorStats::new(k, TEST_VECTOR.as_ref()));
+    }
+}
+
+#[test]
+fn basic_vector_stats_simd() {
+    let scalar_stats = VectorStats::basic(Kernel::Scalar, TEST_VECTOR.as_ref());
+    assert_eq!(scalar_stats.mean, 0.0);
+    assert_eq!(scalar_stats.std_dev, 0.0);
+    for k in Kernel::accelerated() {
+        assert_abs_diff_eq!(scalar_stats, VectorStats::basic(k, TEST_VECTOR.as_ref()));
+    }
+
+    let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0x455A_5469676572);
+    // Cover empty, scalar-only, single-SIMD, unrolled-SIMD, and unaligned tail lengths.
+    for len in [0usize, 1, 3, 4, 5, 15, 16, 19, 31, 63, 64, 65, 135, 1024] {
+        let mixed: Vec<f32> = (0..len).map(|_| rng.random_range(-1.0f32..=1.0)).collect();
+        let positive: Vec<f32> = (0..len).map(|_| rng.random_range(0.5f32..=2.0)).collect();
+        let negative: Vec<f32> = (0..len).map(|_| rng.random_range(-2.0f32..=-0.5)).collect();
+        for vec in [&mixed, &positive, &negative] {
+            let full = VectorStats::new(Kernel::Scalar, vec);
+            let scalar = VectorStats::basic(Kernel::Scalar, vec);
+            assert_eq!(scalar.min, full.min, "len={len}");
+            assert_eq!(scalar.max, full.max, "len={len}");
+            assert_eq!(scalar.mean, 0.0, "len={len}");
+            assert_eq!(scalar.std_dev, 0.0, "len={len}");
+            assert_relative_eq!(
+                scalar.l2_norm_sq,
+                full.l2_norm_sq,
+                epsilon = 1e-5,
+                max_relative = 1e-5
+            );
+
+            for k in Kernel::accelerated() {
+                let accel = VectorStats::basic(k, vec);
+                assert_eq!(accel.min, scalar.min, "kernel={k:?} len={len}");
+                assert_eq!(accel.max, scalar.max, "kernel={k:?} len={len}");
+                assert_eq!(accel.mean, 0.0, "kernel={k:?} len={len}");
+                assert_eq!(accel.std_dev, 0.0, "kernel={k:?} len={len}");
+                assert_relative_eq!(
+                    accel.l2_norm_sq,
+                    scalar.l2_norm_sq,
+                    epsilon = 1e-5,
+                    max_relative = 1e-5
+                );
+            }
+        }
     }
 }
 

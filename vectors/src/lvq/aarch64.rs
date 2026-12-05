@@ -19,6 +19,55 @@ use crate::packing::{self, TURBO_BLOCK_SIZE};
 
 use super::{LAMBDA, MINIMUM_MSE_GRID, QuantizationStats, VectorStats};
 
+pub fn compute_basic_vector_stats(vector: &[f32]) -> VectorStats {
+    let (head, tail) = vector.as_chunks::<4>();
+    let (mut min, mut max, mut dot) = if !head.is_empty() {
+        unsafe {
+            let mut min = [vdupq_n_f32(f32::MAX); 4];
+            let mut max = [vdupq_n_f32(f32::MIN); 4];
+            let mut dot = [vdupq_n_f32(0.0); 4];
+
+            let (head4, head_rem) = head.as_chunks::<4>();
+            for c in head4 {
+                for a in 0..4 {
+                    let x = vld1q_f32(c[a].as_ptr());
+                    min[a] = vminq_f32(min[a], x);
+                    max[a] = vmaxq_f32(max[a], x);
+                    dot[a] = vfmaq_f32(dot[a], x, x);
+                }
+            }
+
+            let mut min = vminq_f32(vminq_f32(min[0], min[1]), vminq_f32(min[2], min[3]));
+            let mut max = vmaxq_f32(vmaxq_f32(max[0], max[1]), vmaxq_f32(max[2], max[3]));
+            let mut dot = vaddq_f32(vaddq_f32(dot[0], dot[1]), vaddq_f32(dot[2], dot[3]));
+
+            for c in head_rem {
+                let x = vld1q_f32(c.as_ptr());
+                min = vminq_f32(min, x);
+                max = vmaxq_f32(max, x);
+                dot = vfmaq_f32(dot, x, x);
+            }
+
+            (vminvq_f32(min), vmaxvq_f32(max), vaddvq_f32(dot))
+        }
+    } else {
+        (f32::MAX, f32::MIN, 0.0)
+    };
+
+    for &x in tail {
+        min = x.min(min);
+        max = x.max(max);
+        dot = x.mul_add(x, dot);
+    }
+
+    VectorStats {
+        min,
+        max,
+        l2_norm_sq: dot,
+        ..Default::default()
+    }
+}
+
 pub fn compute_vector_stats(vector: &[f32]) -> VectorStats {
     let tail_split = vector.len() & !3;
     let (min, max, mean, mean_sq, dot) = if tail_split > 0 {

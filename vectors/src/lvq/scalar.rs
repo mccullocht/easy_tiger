@@ -7,6 +7,21 @@ use super::{
 };
 use crate::packing::{TurboPacker, TurboUnpacker};
 
+pub fn compute_basic_vector_stats(vector: &[f32]) -> VectorStats {
+    let (min, max, dot) = vector
+        .iter()
+        .copied()
+        .fold((f32::MAX, f32::MIN, 0.0f32), |(min, max, dot), x| {
+            (x.min(min), x.max(max), x.mul_add(x, dot))
+        });
+    VectorStats {
+        min,
+        max,
+        l2_norm_sq: dot,
+        ..Default::default()
+    }
+}
+
 pub fn compute_vector_stats(vector: &[f32]) -> VectorStats {
     let (min, max, mean, variance, dot) = vector.iter().copied().enumerate().fold(
         (f32::MAX, f32::MIN, 0.0, 0.0, 0.0),

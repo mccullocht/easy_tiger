@@ -125,6 +125,25 @@ impl VectorStats {
             Kernel::Avx512 => unsafe { x86_64::compute_vector_stats_avx512(value) },
         }
     }
+
+    /// Compute only `min`, `max`, and `l2_norm_sq`, leaving `mean` and `std_dev` zeroed.
+    /// Used when interval optimization is skipped (e.g. 8-bit quantization).
+    fn basic(k: Kernel, value: &[f32]) -> Self {
+        if value.is_empty() {
+            return VectorStats {
+                l2_norm_sq: 1.0,
+                ..Default::default()
+            };
+        }
+
+        match k {
+            Kernel::Scalar => scalar::compute_basic_vector_stats(value),
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => aarch64::compute_basic_vector_stats(value),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512 => unsafe { x86_64::compute_basic_vector_stats_avx512(value) },
+        }
+    }
 }
 
 fn optimize_interval(k: Kernel, vector: &[f32], stats: &VectorStats, bits: usize) -> (f32, f32) {
@@ -497,7 +516,11 @@ impl<const B: usize> TurboPrimaryCoder<B> {
 
     fn encode_parts_to(k: Kernel, vector: &[f32], out: &mut [u8]) -> PrimaryVectorHeader {
         crate::assert_finite_vector(vector);
-        let stats = VectorStats::new(k, vector);
+        let stats = if B >= 8 {
+            VectorStats::basic(k, vector)
+        } else {
+            VectorStats::new(k, vector)
+        };
         // The quantization interval is stored as f16 so the component range must fit in f16.
         assert!(
             f16::from_f32(stats.min).is_finite() && f16::from_f32(stats.max).is_finite(),

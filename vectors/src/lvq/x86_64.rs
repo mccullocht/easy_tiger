@@ -37,6 +37,58 @@ unsafe fn mm512_round_nonnegative_ties_away_zero_ps(v: __m512) -> __m512 {
     )
 }
 
+#[target_feature(enable = "avx512f")]
+pub unsafe fn compute_basic_vector_stats_avx512(vector: &[f32]) -> VectorStats {
+    let (head, tail) = vector.as_chunks::<16>();
+    let (mut min, mut max, mut dot) = if !head.is_empty() {
+        let mut min = [_mm512_set1_ps(f32::MAX); 4];
+        let mut max = [_mm512_set1_ps(f32::MIN); 4];
+        let mut dot = [_mm512_set1_ps(0.0); 4];
+
+        let (head4, head_rem) = head.as_chunks::<4>();
+        for c in head4 {
+            for a in 0..4 {
+                let x = _mm512_loadu_ps(c[a].as_ptr());
+                min[a] = _mm512_min_ps(min[a], x);
+                max[a] = _mm512_max_ps(max[a], x);
+                dot[a] = _mm512_fmadd_ps(x, x, dot[a]);
+            }
+        }
+
+        let mut min = _mm512_min_ps(_mm512_min_ps(min[0], min[1]), _mm512_min_ps(min[2], min[3]));
+        let mut max = _mm512_max_ps(_mm512_max_ps(max[0], max[1]), _mm512_max_ps(max[2], max[3]));
+        let mut dot = _mm512_add_ps(_mm512_add_ps(dot[0], dot[1]), _mm512_add_ps(dot[2], dot[3]));
+
+        for c in head_rem {
+            let x = _mm512_loadu_ps(c.as_ptr());
+            min = _mm512_min_ps(min, x);
+            max = _mm512_max_ps(max, x);
+            dot = _mm512_fmadd_ps(x, x, dot);
+        }
+
+        (
+            _mm512_reduce_min_ps(min),
+            _mm512_reduce_max_ps(max),
+            _mm512_reduce_add_ps(dot),
+        )
+    } else {
+        (f32::MAX, f32::MIN, 0.0)
+    };
+
+    for &x in tail {
+        min = x.min(min);
+        max = x.max(max);
+        dot = x.mul_add(x, dot);
+    }
+
+    VectorStats {
+        min,
+        max,
+        l2_norm_sq: dot,
+        ..Default::default()
+    }
+}
+
 #[target_feature(enable = "avx512f,avx,fma,avx512dq")]
 pub unsafe fn compute_vector_stats_avx512(vector: &[f32]) -> VectorStats {
     let mut minv = _mm512_set1_ps(f32::MAX);

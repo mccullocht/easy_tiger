@@ -194,6 +194,29 @@ pub fn query4_doc1_bitplane_dot(query: &[u8], doc: &[u8]) -> u32 {
     pdot[0] + pdot[1] * 2 + pdot[2] * 4 + pdot[3] * 8
 }
 
+#[inline(always)]
+pub fn encode_i8_bytes(vector: &[i8], out: &mut [u8]) -> (u32, u64) {
+    assert_eq!(vector.len(), out.len());
+    let mut component_sum = 0u32;
+    let mut l2_norm_sq = 0u64;
+    // Chunk at 65_536 so per-chunk u32 sums cannot overflow (65_536 * 128^2 = 2^30 < u32::MAX)
+    // while allowing auto-vectorization with 32-bit integer accumulators.
+    for (vc, oc) in vector.chunks(65_536).zip(out.chunks_mut(65_536)) {
+        let mut chunk_sum = 0u32;
+        let mut chunk_sq = 0u32;
+        for (&x, o) in vc.iter().zip(oc.iter_mut()) {
+            let q = (x as u8) ^ 0x80;
+            *o = q;
+            chunk_sum += q as u32;
+            let xi = x as i32;
+            chunk_sq += (xi * xi) as u32;
+        }
+        component_sum += chunk_sum;
+        l2_norm_sq += chunk_sq as u64;
+    }
+    (component_sum, l2_norm_sq)
+}
+
 #[inline]
 pub fn primary_query8_dot_unnormalized<const B: usize>(
     query: &[u8],

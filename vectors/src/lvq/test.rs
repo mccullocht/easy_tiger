@@ -1,7 +1,10 @@
 use approx::{AbsDiffEq, abs_diff_eq, assert_abs_diff_eq};
 use rand::{RngExt, SeedableRng, TryRng, rngs::SysRng};
 
-use crate::lvq::{Kernel, PrimaryVectorHeader, TurboPrimaryCoder, VectorStats};
+use crate::lvq::{
+    Kernel, PrimaryVectorHeader, TurboPrimaryCoder, VectorStats, encode_i8_parts_to,
+    encode_i8_with_kernel,
+};
 use crate::{F32VectorCoder, F32VectorCoding, VectorSimilarity, float32::l2_normalize};
 
 impl AbsDiffEq for PrimaryVectorHeader {
@@ -588,6 +591,248 @@ fn tlvq8_encode_roundtrip() {
             assert_eq!(header.component_sum, reheader.component_sum, "{ctx}");
             assert_eq!(codes, recodes, "{ctx}");
             assert_eq!(decoded, coder.decode(&reencoded), "{ctx}");
+        }
+    }
+}
+
+#[test]
+fn encode_i8_as_tlvq8_kernel_parity() {
+    let seed = SysRng.try_next_u64().unwrap();
+    println!("SEED {seed:#016x}");
+    let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
+
+    for dim in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 257, 1024] {
+        let v: Vec<i8> = (0..dim).map(|_| rng.random::<i8>()).collect();
+        for sim in VectorSimilarity::all() {
+            let expected = encode_i8_with_kernel(Kernel::Scalar, &v, sim);
+            for k in Kernel::accelerated() {
+                let actual = encode_i8_with_kernel(k, &v, sim);
+                assert_eq!(expected, actual, "kernel={k:?} sim={sim} dim={dim}");
+            }
+        }
+    }
+}
+
+#[test]
+fn encode_i8_as_tlvq8_euclidean_lossless() {
+    let seed = SysRng.try_next_u64().unwrap();
+    println!("SEED {seed:#016x}");
+    let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
+    let coder = F32VectorCoding::TLVQ8.coder();
+
+    for i in 0..256 {
+        let dim = rng.random_range(1..=512);
+        // Mix full-range and narrow-range i8 vectors to confirm zero loss even when max - min < 255.
+        let v: Vec<i8> = if i % 2 == 0 {
+            (0..dim).map(|_| rng.random::<i8>()).collect()
+        } else {
+            (0..dim).map(|_| rng.random_range(-20i8..=30)).collect()
+        };
+
+        let encoded = crate::encode_i8_as_tlvq8(&v, VectorSimilarity::Euclidean);
+        let (header, _) = PrimaryVectorHeader::deserialize(&encoded).unwrap();
+        assert_eq!(header.lower, -128.0);
+        assert_eq!(header.upper, 127.0);
+        assert_eq!(header.perpendicular_error_term, 0.0);
+        assert_eq!(header.parallel_error_term, 0.0);
+
+        let decoded = coder.decode(&encoded);
+        let expected: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+        assert_eq!(decoded, expected, "index={i} dim={dim}");
+    }
+}
+
+#[test]
+fn encode_i8_as_tlvq8_dot_residual_terms_match_explicit() {
+    let seed = SysRng.try_next_u64().unwrap();
+    println!("SEED {seed:#016x}");
+    let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
+    let coder = F32VectorCoding::TLVQ8.coder();
+
+    for i in 0..256 {
+        let dim = rng.random_range(1..=512);
+        let v: Vec<i8> = (0..dim).map(|_| rng.random::<i8>()).collect();
+        if v.iter().all(|&x| x == 0) {
+            continue;
+        }
+
+        let mut out = vec![0u8; dim];
+        let header = encode_i8_parts_to(Kernel::default(), VectorSimilarity::Dot, &v, &mut out);
+        assert_eq!(header.l2_norm, 1.0);
+
+        let encoded = crate::encode_i8_as_tlvq8(&v, VectorSimilarity::Dot);
+        let decoded = coder.decode(&encoded);
+
+        let norm = v.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+        let mut explicit_ip = 0.0f64;
+        let mut explicit_err_sq = 0.0f64;
+        for (&xi, &di) in v.iter().zip(&decoded) {
+            let vi = xi as f64 / norm;
+            let ri = vi - di as f64;
+            explicit_ip += vi * ri;
+            explicit_err_sq += ri * ri;
+            assert!(
+                ri.abs() < 2e-3,
+                "index={i} dim={dim} decode error too large: vi={vi} di={di}"
+            );
+        }
+        let explicit_perp = (explicit_err_sq - explicit_ip * explicit_ip)
+            .max(0.0)
+            .sqrt();
+
+        assert_abs_diff_eq!(
+            header.parallel_error_term,
+            explicit_ip as f32,
+            epsilon = 1e-6
+        );
+        assert_abs_diff_eq!(
+            header.perpendicular_error_term,
+            explicit_perp as f32,
+            epsilon = 1e-6
+        );
+    }
+}
+
+#[test]
+fn encode_i8_as_tlvq8_distances_and_qvd() {
+    let seed = SysRng.try_next_u64().unwrap();
+    println!("SEED {seed:#016x}");
+    let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
+
+    let i8_coder = crate::int8::VectorCoder::default();
+    let tlvq8_coder = F32VectorCoding::TLVQ8.coder();
+
+    for sim in VectorSimilarity::all() {
+        let i8_dist = F32VectorCoding::I8.distance_symmetric(sim).unwrap();
+        let tlvq8_dist = F32VectorCoding::TLVQ8.distance_symmetric(sim).unwrap();
+
+        for i in 0..256 {
+            let dim = rng.random_range(16..=512);
+            let a: Vec<i8> = (0..dim).map(|_| rng.random::<i8>()).collect();
+            let b: Vec<i8> = (0..dim).map(|_| rng.random::<i8>()).collect();
+
+            let i8_a = i8_coder.encode(&a);
+            let i8_b = i8_coder.encode(&b);
+            let exact = i8_dist.distance(&i8_a, &i8_b);
+
+            let enc_a = crate::encode_i8_as_tlvq8(&a, sim);
+            let enc_b = crate::encode_i8_as_tlvq8(&b, sim);
+
+            let sym_d = tlvq8_dist.distance(&enc_a, &enc_b);
+            let qsym_d = F32VectorCoding::TLVQ8
+                .query_distance_symmetric(sim, enc_a.as_slice())
+                .unwrap()
+                .distance(&enc_b);
+            let i8_qvd = crate::tlvq8_query_distance_from_i8(sim, &a);
+            let qvd_d = i8_qvd.distance(&enc_b);
+
+            // Cross-compatibility with f32-encoded TLVQ8 documents and queries.
+            let f32_a = crate::prepare_vector_from_i8(&a, None, sim.angular(), None);
+            let f32_b = crate::prepare_vector_from_i8(&b, None, sim.angular(), None);
+            let f32_enc_b = tlvq8_coder.encode(&f32_b);
+            let qvd_vs_f32_doc = i8_qvd.distance(&f32_enc_b);
+            let f32_qvd_vs_i8_doc = F32VectorCoding::TLVQ8
+                .query_distance_asymmetric(sim, f32_a.as_slice())
+                .distance(&enc_b);
+
+            let est = i8_qvd.estimated_distance(&enc_b);
+            assert!(est.distance.is_finite());
+            assert!(est.error.is_finite() && est.error >= 0.0);
+
+            if sim == VectorSimilarity::Euclidean {
+                assert_eq!(sym_d, qvd_d, "sim={sim} index={i} dim={dim}");
+                assert_eq!(qsym_d, qvd_d, "sim={sim} index={i} dim={dim}");
+                let tol = (exact * 1e-5).max(1.0);
+                assert_abs_diff_eq!(sym_d, exact, epsilon = tol);
+                assert_abs_diff_eq!(qvd_vs_f32_doc, exact, epsilon = (exact * 1e-2).max(10.0));
+                assert_abs_diff_eq!(
+                    f32_qvd_vs_i8_doc,
+                    exact,
+                    epsilon = (exact * 1e-2).max(10.0)
+                );
+            } else {
+                assert_abs_diff_eq!(sym_d, exact, epsilon = 2e-3);
+                assert_abs_diff_eq!(qsym_d, exact, epsilon = 2e-3);
+                assert_abs_diff_eq!(qvd_d, exact, epsilon = 2e-3);
+                assert_abs_diff_eq!(qvd_vs_f32_doc, exact, epsilon = 5e-3);
+                assert_abs_diff_eq!(f32_qvd_vs_i8_doc, exact, epsilon = 5e-3);
+            }
+        }
+    }
+}
+
+#[test]
+fn encode_i8_as_tlvq8_degenerates() {
+    let coder = F32VectorCoding::TLVQ8.coder();
+
+    // Empty vector.
+    for sim in VectorSimilarity::all() {
+        let enc = crate::encode_i8_as_tlvq8(&[], sim);
+        assert_eq!(coder.decode(&enc), Vec::<f32>::new());
+        let qvd = crate::tlvq8_query_distance_from_i8(sim, &[]);
+        assert!(qvd.distance(&enc).is_finite());
+    }
+
+    for dim in [1usize, 16, 65, 256] {
+        let mut one_hot_1 = vec![0i8; dim];
+        one_hot_1[0] = 1;
+        let mut one_hot_max = vec![0i8; dim];
+        one_hot_max[0] = i8::MAX;
+        let mut one_hot_min = vec![0i8; dim];
+        one_hot_min[0] = i8::MIN;
+        let cases: Vec<(&str, Vec<i8>)> = vec![
+            ("zero", vec![0; dim]),
+            ("const_pos", vec![42; dim]),
+            ("const_neg", vec![-42; dim]),
+            ("all_min", vec![i8::MIN; dim]),
+            ("all_max", vec![i8::MAX; dim]),
+            ("one_hot_1", one_hot_1),
+            ("one_hot_max", one_hot_max),
+            ("one_hot_min", one_hot_min),
+            (
+                "alternating",
+                (0..dim)
+                    .map(|i| if i % 2 == 0 { i8::MAX } else { i8::MIN })
+                    .collect(),
+            ),
+        ];
+
+        for sim in VectorSimilarity::all() {
+            let sym = F32VectorCoding::TLVQ8.distance_symmetric(sim).unwrap();
+            let encoded: Vec<_> = cases
+                .iter()
+                .map(|(name, v)| {
+                    let enc = crate::encode_i8_as_tlvq8(v, sim);
+                    let dec = coder.decode(&enc);
+                    assert!(
+                        dec.iter().all(|x| x.is_finite()),
+                        "{sim} dim={dim} {name}: non-finite decode"
+                    );
+                    (*name, v, enc)
+                })
+                .collect();
+
+            for (na, va, ea) in &encoded {
+                let qvd = crate::tlvq8_query_distance_from_i8(sim, va);
+                for (nb, _, eb) in &encoded {
+                    let ds = sym.distance(ea, eb);
+                    let dq = qvd.distance(eb);
+                    let est = qvd.estimated_distance(eb);
+                    for (label, d) in [("sym", ds), ("qvd", dq), ("est", est.distance)] {
+                        assert!(
+                            d.is_finite(),
+                            "{sim} dim={dim} {na}<->{nb} {label}: non-finite {d}"
+                        );
+                        if sim.angular() {
+                            assert!(
+                                (0.0..=1.0).contains(&d),
+                                "{sim} dim={dim} {na}<->{nb} {label}: out of [0, 1]: {d}"
+                            );
+                        }
+                    }
+                    assert!(est.error.is_finite() && est.error >= 0.0);
+                }
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use rand::{RngExt, SeedableRng};
 use vectors::rotate::{Kernel, Rotator};
-use vectors::{F32VectorCoding, VectorSimilarity, int8, prepare_vector};
+use vectors::{F32VectorCoding, VectorSimilarity, encode_i8_as_tlvq8, int8, prepare_vector};
 
 const SEED: u64 = 0x455A_5469676572;
 const DIMENSIONS: usize = 1024;
@@ -109,6 +109,12 @@ fn int8_benchmarks(c: &mut Criterion) {
     c.bench_function("i8/decode", |b| {
         b.iter(|| coder.decode_to(&out, std::hint::black_box(&mut decoded)))
     });
+
+    for sim in VectorSimilarity::all() {
+        c.bench_function(&format!("i8->tlvq8/coding/{sim}"), |b| {
+            b.iter(|| encode_i8_as_tlvq8(std::hint::black_box(&vector), sim))
+        });
+    }
 }
 
 fn rslm_benchmarks(c: &mut Criterion) {

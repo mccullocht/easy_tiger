@@ -194,6 +194,21 @@ pub fn query4_doc1_bitplane_dot(query: &[u8], doc: &[u8]) -> u32 {
     pdot[0] + pdot[1] * 2 + pdot[2] * 4 + pdot[3] * 8
 }
 
+#[inline(always)]
+pub fn encode_i8_bytes(vector: &[i8], out: &mut [u8]) -> (u32, u32) {
+    assert_eq!(vector.len(), out.len());
+    let mut component_sum = 0u32;
+    let mut l2_norm_sq = 0u32;
+    for (&x, o) in vector.iter().zip(out.iter_mut()) {
+        let q = (x as u8) ^ 0x80;
+        *o = q;
+        component_sum += q as u32;
+        let xi = x as i32;
+        l2_norm_sq += (xi * xi) as u32;
+    }
+    (component_sum, l2_norm_sq)
+}
+
 #[inline]
 pub fn primary_query8_dot_unnormalized<const B: usize>(
     query: &[u8],

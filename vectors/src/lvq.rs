@@ -547,6 +547,96 @@ impl<const B: usize> TurboPrimaryCoder<B> {
     }
 }
 
+fn encode_i8_parts_to(
+    k: Kernel,
+    similarity: VectorSimilarity,
+    vector: &[i8],
+    out: &mut [u8],
+) -> PrimaryVectorHeader {
+    assert_eq!(vector.len(), out.len());
+    if vector.is_empty() {
+        return PrimaryVectorHeader {
+            l2_norm: 1.0,
+            perpendicular_error_term: 0.0,
+            parallel_error_term: 0.0,
+            lower: 0.0,
+            upper: 0.0,
+            component_sum: 0,
+        };
+    }
+
+    let (component_sum, l2_norm_sq) = match k {
+        Kernel::Scalar => scalar::encode_i8_bytes(vector, out),
+        #[cfg(target_arch = "aarch64")]
+        Kernel::Neon => aarch64::encode_i8_bytes(vector, out),
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx512 => unsafe { x86_64::encode_i8_bytes_avx512(vector, out) },
+    };
+
+    match similarity {
+        VectorSimilarity::Euclidean => PrimaryVectorHeader {
+            l2_norm: (l2_norm_sq as f64).sqrt() as f32,
+            perpendicular_error_term: 0.0,
+            parallel_error_term: 0.0,
+            lower: -128.0,
+            upper: 127.0,
+            component_sum,
+        },
+        VectorSimilarity::Dot if l2_norm_sq == 0 => PrimaryVectorHeader {
+            l2_norm: 0.0,
+            perpendicular_error_term: 0.0,
+            parallel_error_term: 0.0,
+            lower: -128.0,
+            upper: 127.0,
+            component_sum,
+        },
+        VectorSimilarity::Dot => {
+            let norm = (l2_norm_sq as f64).sqrt();
+            let lower = f16::from_f64(-128.0 / norm).to_f32();
+            let upper = f16::from_f64(127.0 / norm).to_f32();
+            let range = upper - lower;
+            let delta = if range > 0.0 {
+                (range / 255.0) as f64
+            } else {
+                0.0
+            };
+            // Unit-normalized component is v_i = x_i / norm; decoded value is
+            // lower + delta * (x_i + 128) = delta * x_i + (lower + 128 * delta).
+            // Residual r_i = v_i - decoded_i = a * x_i + b, so residual inner product and squared
+            // residual norm follow in O(1) from sum(x_i) and sum(x_i^2) = norm^2.
+            let d = vector.len() as f64;
+            let sum_x = (component_sum as i64 - 128 * vector.len() as i64) as f64;
+            let sum_x_sq = l2_norm_sq as f64;
+            let a = norm.recip() - delta;
+            let b = -(lower as f64 + 128.0 * delta);
+            let residual_ip = a * norm + (b / norm) * sum_x;
+            let residual_error_sq = a * a * sum_x_sq + 2.0 * a * b * sum_x + b * b * d;
+            let perp_error_sq = (residual_error_sq - residual_ip * residual_ip).max(0.0);
+
+            PrimaryVectorHeader {
+                l2_norm: 1.0,
+                perpendicular_error_term: perp_error_sq.sqrt() as f32,
+                parallel_error_term: residual_ip as f32,
+                lower,
+                upper,
+                component_sum,
+            }
+        }
+    }
+}
+
+pub(crate) fn encode_i8(vector: &[i8], similarity: VectorSimilarity) -> Vec<u8> {
+    encode_i8_with_kernel(Kernel::default(), vector, similarity)
+}
+
+fn encode_i8_with_kernel(k: Kernel, vector: &[i8], similarity: VectorSimilarity) -> Vec<u8> {
+    let mut out = vec![0u8; PrimaryVectorHeader::LEN + vector.len()];
+    let (header_bytes, vector_bytes) = PrimaryVectorHeader::split_output_buf(&mut out).unwrap();
+    let header = encode_i8_parts_to(k, similarity, vector, vector_bytes);
+    header.serialize(header_bytes);
+    out
+}
+
 impl<const B: usize> F32VectorCoder for TurboPrimaryCoder<B> {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
         let (header_bytes, vector_bytes) = PrimaryVectorHeader::split_output_buf(out).unwrap();
@@ -641,6 +731,22 @@ impl<const B: usize> TurboPrimaryQueryDistance<B> {
         let k = Kernel::default();
         let (header, query) =
             TurboPrimaryCoder::<PRIMARY_QUERY_BITS>::encode_parts(k, query.as_ref());
+        Self::from_parts(k, similarity, header, query)
+    }
+
+    pub(crate) fn from_i8(similarity: VectorSimilarity, query: &[i8]) -> Self {
+        let k = Kernel::default();
+        let mut query_bytes = vec![0u8; query.len()];
+        let header = encode_i8_parts_to(k, similarity, query, &mut query_bytes);
+        Self::from_parts(k, similarity, header, query_bytes)
+    }
+
+    fn from_parts(
+        k: Kernel,
+        similarity: VectorSimilarity,
+        header: PrimaryVectorHeader,
+        query: Vec<u8>,
+    ) -> Self {
         let terms = VectorDecodeTerms::from_primary::<PRIMARY_QUERY_BITS>(header);
         let error_terms = ErrorBoundTerms::from_header(&header, query.len(), similarity);
 

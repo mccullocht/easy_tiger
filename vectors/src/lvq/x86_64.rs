@@ -6,17 +6,19 @@ use std::arch::x86_64::{
     _mm_lddqu_si128, _mm_movehl_ps, _mm_mul_pd, _mm_mul_ps, _mm_set1_epi64x, _mm_set1_pd,
     _mm_set1_ps, _mm_storeu_si128, _mm_sub_pd, _mm_sub_ps, _mm256_add_ps, _mm256_castps256_ps128,
     _mm256_cvtepu8_epi16, _mm256_extractf32x4_ps, _mm256_fmadd_ps, _mm256_mul_ps, _mm256_set1_ps,
-    _mm256_sub_ps, _mm512_add_epi32, _mm512_add_ps, _mm512_and_si512, _mm512_broadcast_i32x4,
-    _mm512_castps512_ps256, _mm512_cvtepi16_epi32, _mm512_cvtepi32_epi8, _mm512_cvtepu32_ps,
-    _mm512_cvtps_epu32, _mm512_div_ps, _mm512_dpbusd_epi32, _mm512_dpwssd_epi32,
-    _mm512_extractf32x8_ps, _mm512_fmadd_ps, _mm512_loadu_epi8, _mm512_loadu_ps,
-    _mm512_mask_mul_ps, _mm512_mask_sub_ps, _mm512_maskz_loadu_epi8, _mm512_maskz_loadu_epi64,
+    _mm256_sub_ps, _mm512_add_epi8, _mm512_add_epi32, _mm512_add_ps, _mm512_and_si512,
+    _mm512_broadcast_i32x4, _mm512_castps512_ps256, _mm512_cvtepi16_epi32, _mm512_cvtepi32_epi8,
+    _mm512_cvtepu32_ps, _mm512_cvtps_epu32, _mm512_div_ps, _mm512_dpbusd_epi32,
+    _mm512_dpwssd_epi32, _mm512_extractf32x8_ps, _mm512_fmadd_ps, _mm512_loadu_epi8,
+    _mm512_loadu_ps, _mm512_loadu_si512, _mm512_mask_mul_ps, _mm512_mask_storeu_epi8,
+    _mm512_mask_sub_ps, _mm512_maskz_add_epi8, _mm512_maskz_loadu_epi8, _mm512_maskz_loadu_epi64,
     _mm512_maskz_loadu_ps, _mm512_max_ps, _mm512_min_ps, _mm512_mul_ps, _mm512_mullo_epi32,
     _mm512_or_si512, _mm512_popcnt_epi32, _mm512_reduce_add_epi32, _mm512_reduce_add_ps,
     _mm512_reduce_max_ps, _mm512_reduce_min_ps, _mm512_roundscale_ps, _mm512_set_epi32,
-    _mm512_set_epi64, _mm512_set1_epi8, _mm512_set1_epi32, _mm512_set1_ps, _mm512_shuffle_i64x2,
-    _mm512_sll_epi32, _mm512_srli_epi32, _mm512_srli_epi64, _mm512_srlv_epi64, _mm512_storeu_ps,
-    _mm512_sub_ps, _mm512_unpackhi_epi8, _mm512_unpacklo_epi8,
+    _mm512_set_epi64, _mm512_set1_epi8, _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_si512,
+    _mm512_shuffle_i64x2, _mm512_sll_epi32, _mm512_srli_epi32, _mm512_srli_epi64,
+    _mm512_srlv_epi64, _mm512_storeu_ps, _mm512_storeu_si512, _mm512_sub_ps,
+    _mm512_unpackhi_epi8, _mm512_unpacklo_epi8,
 };
 
 use crate::lvq::{TurboPrimaryVector, VectorEncodeTerms};
@@ -370,7 +372,38 @@ pub unsafe fn primary_decode_avx512<const B: usize>(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
 #[inline]
 pub unsafe fn encode_i8_bytes_avx512(vector: &[i8], out: &mut [u8]) -> (u32, u32) {
-    super::scalar::encode_i8_bytes(vector, out)
+    assert_eq!(vector.len(), out.len());
+    let sign_flip = _mm512_set1_epi8(-128);
+    let ones = _mm512_set1_epi8(1);
+    let mut sum_q = _mm512_setzero_si512();
+    let mut ip_qx = _mm512_setzero_si512();
+
+    // Flipping the sign bit is equivalent to wrapping +128 in i8, so q_i = x_i + 128 in u8.
+    // VNNI dpbusd computes u8*i8 -> i32, giving both sum(q_i) and sum(q_i * x_i) = sum(x_i^2) +
+    // 128 * sum(x_i) in two instructions per 64 elements.
+    let (vhead, vtail) = vector.as_chunks::<64>();
+    let (ohead, otail) = out.as_chunks_mut::<64>();
+    for (vc, oc) in vhead.iter().zip(ohead.iter_mut()) {
+        let x = _mm512_loadu_si512(vc.as_ptr() as *const __m512i);
+        let q = _mm512_add_epi8(x, sign_flip);
+        _mm512_storeu_si512(oc.as_mut_ptr() as *mut __m512i, q);
+        sum_q = _mm512_dpbusd_epi32(sum_q, q, ones);
+        ip_qx = _mm512_dpbusd_epi32(ip_qx, q, x);
+    }
+
+    if !vtail.is_empty() {
+        let mask = u64::MAX >> (64 - vtail.len());
+        let x = _mm512_maskz_loadu_epi8(mask, vtail.as_ptr());
+        let q = _mm512_maskz_add_epi8(mask, x, sign_flip);
+        _mm512_mask_storeu_epi8(otail.as_mut_ptr() as *mut i8, mask, q);
+        sum_q = _mm512_dpbusd_epi32(sum_q, q, ones);
+        ip_qx = _mm512_dpbusd_epi32(ip_qx, q, x);
+    }
+
+    let component_sum = _mm512_reduce_add_epi32(sum_q) as u32;
+    let sum_x = component_sum.wrapping_sub((vector.len() as u32).wrapping_shl(7));
+    let l2_norm_sq = (_mm512_reduce_add_epi32(ip_qx) as u32).wrapping_sub(sum_x.wrapping_shl(7));
+    (component_sum, l2_norm_sq)
 }
 
 #[target_feature(enable = "avx512vnni,avx512bw,avx512vl,avx512vpopcntdq,avx512f")]

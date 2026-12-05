@@ -601,7 +601,9 @@ fn encode_i8_as_tlvq8_kernel_parity() {
     println!("SEED {seed:#016x}");
     let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
 
-    for dim in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 257, 1024] {
+    for dim in [
+        0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 257, 1024,
+    ] {
         let v: Vec<i8> = (0..dim).map(|_| rng.random::<i8>()).collect();
         for sim in VectorSimilarity::all() {
             let expected = encode_i8_with_kernel(Kernel::Scalar, &v, sim);
@@ -745,11 +747,7 @@ fn encode_i8_as_tlvq8_distances_and_qvd() {
                 let tol = (exact * 1e-5).max(1.0);
                 assert_abs_diff_eq!(sym_d, exact, epsilon = tol);
                 assert_abs_diff_eq!(qvd_vs_f32_doc, exact, epsilon = (exact * 1e-2).max(10.0));
-                assert_abs_diff_eq!(
-                    f32_qvd_vs_i8_doc,
-                    exact,
-                    epsilon = (exact * 1e-2).max(10.0)
-                );
+                assert_abs_diff_eq!(f32_qvd_vs_i8_doc, exact, epsilon = (exact * 1e-2).max(10.0));
             } else {
                 assert_abs_diff_eq!(sym_d, exact, epsilon = 2e-3);
                 assert_abs_diff_eq!(qsym_d, exact, epsilon = 2e-3);

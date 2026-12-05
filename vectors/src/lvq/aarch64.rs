@@ -5,13 +5,13 @@
 use std::arch::aarch64::{
     float32x4_t, uint8x16_t, uint8x16x4_t, uint32x4_t, vaddlvq_u8, vaddlvq_u16, vaddq_f32,
     vaddq_f64, vaddq_u16, vaddq_u32, vaddvq_f32, vaddvq_s32, vaddvq_u32, vandq_u8, vandq_u32,
-    vcntq_u8, vcvt_f64_f32, vcvt_high_f64_f32, vcvtaq_u32_f32, vcvtq_f32_u32, vdivq_f32,
-    vdotq_s32, vdotq_u32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s8, vdupq_n_s32, vdupq_n_u8,
-    vdupq_n_u16, vdupq_n_u32, veorq_u8, vextq_f64, vfmaq_f32, vfmaq_f64, vget_low_f32,
-    vgetq_lane_f64, vld1q_f32, vld1q_s8, vld1q_u8, vld1q_u8_x4, vmaxq_f32, vmaxvq_f32, vminq_f32,
-    vminvq_f32, vmulq_f32, vmulq_f64, vorrq_u8, vpaddlq_u8, vqtbl1q_u8, vqtbl4q_u8,
-    vreinterpretq_u8_s8, vreinterpretq_u8_u32, vreinterpretq_u32_u8, vrndaq_f32, vshlq_u8,
-    vshrq_n_u8, vshrq_n_u32, vst1q_f32, vst1q_u8, vsubq_f32, vsubq_f64,
+    vcntq_u8, vcvt_f64_f32, vcvt_high_f64_f32, vcvtaq_u32_f32, vcvtq_f32_u32, vdivq_f32, vdotq_s32,
+    vdotq_u32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s8, vdupq_n_s32, vdupq_n_u8, vdupq_n_u16,
+    vdupq_n_u32, veorq_u8, vextq_f64, vfmaq_f32, vfmaq_f64, vget_low_f32, vgetq_lane_f64,
+    vld1q_f32, vld1q_s8, vld1q_u8, vld1q_u8_x4, vmaxq_f32, vmaxvq_f32, vminq_f32, vminvq_f32,
+    vmulq_f32, vmulq_f64, vorrq_u8, vpaddlq_u8, vqtbl1q_u8, vqtbl4q_u8, vreinterpretq_u8_s8,
+    vreinterpretq_u8_u32, vreinterpretq_u32_u8, vrndaq_f32, vshlq_u8, vshrq_n_u8, vshrq_n_u32,
+    vst1q_f32, vst1q_u8, vsubq_f32, vsubq_f64,
 };
 
 use crate::lvq::{TurboPrimaryVector, VectorEncodeTerms, scalar};

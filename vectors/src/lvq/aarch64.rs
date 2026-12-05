@@ -16,7 +16,80 @@ use std::arch::aarch64::{
 use crate::lvq::{TurboPrimaryVector, VectorEncodeTerms, scalar};
 use crate::packing::{self, TURBO_BLOCK_SIZE};
 
-use super::{LAMBDA, MINIMUM_MSE_GRID, QuantizationStats, VectorStats};
+use super::{BasicVectorStats, LAMBDA, MINIMUM_MSE_GRID, QuantizationStats, VectorStats};
+
+pub fn compute_basic_vector_stats(vector: &[f32]) -> BasicVectorStats {
+    let (head, tail) = vector.as_chunks::<4>();
+    let (mut min, mut max, mut dot) = if !head.is_empty() {
+        unsafe {
+            let mut min0 = vdupq_n_f32(f32::MAX);
+            let mut max0 = vdupq_n_f32(f32::MIN);
+            let mut dot0 = vdupq_n_f32(0.0);
+
+            let (head4, head_rem) = head.as_chunks::<4>();
+            if !head4.is_empty() {
+                let mut min1 = vdupq_n_f32(f32::MAX);
+                let mut min2 = vdupq_n_f32(f32::MAX);
+                let mut min3 = vdupq_n_f32(f32::MAX);
+                let mut max1 = vdupq_n_f32(f32::MIN);
+                let mut max2 = vdupq_n_f32(f32::MIN);
+                let mut max3 = vdupq_n_f32(f32::MIN);
+                let mut dot1 = vdupq_n_f32(0.0);
+                let mut dot2 = vdupq_n_f32(0.0);
+                let mut dot3 = vdupq_n_f32(0.0);
+
+                for [c0, c1, c2, c3] in head4 {
+                    let x0 = vld1q_f32(c0.as_ptr());
+                    min0 = vminq_f32(min0, x0);
+                    max0 = vmaxq_f32(max0, x0);
+                    dot0 = vfmaq_f32(dot0, x0, x0);
+
+                    let x1 = vld1q_f32(c1.as_ptr());
+                    min1 = vminq_f32(min1, x1);
+                    max1 = vmaxq_f32(max1, x1);
+                    dot1 = vfmaq_f32(dot1, x1, x1);
+
+                    let x2 = vld1q_f32(c2.as_ptr());
+                    min2 = vminq_f32(min2, x2);
+                    max2 = vmaxq_f32(max2, x2);
+                    dot2 = vfmaq_f32(dot2, x2, x2);
+
+                    let x3 = vld1q_f32(c3.as_ptr());
+                    min3 = vminq_f32(min3, x3);
+                    max3 = vmaxq_f32(max3, x3);
+                    dot3 = vfmaq_f32(dot3, x3, x3);
+                }
+
+                min0 = vminq_f32(vminq_f32(min0, min1), vminq_f32(min2, min3));
+                max0 = vmaxq_f32(vmaxq_f32(max0, max1), vmaxq_f32(max2, max3));
+                dot0 = vaddq_f32(vaddq_f32(dot0, dot1), vaddq_f32(dot2, dot3));
+            }
+
+            for c in head_rem {
+                let x = vld1q_f32(c.as_ptr());
+                min0 = vminq_f32(min0, x);
+                max0 = vmaxq_f32(max0, x);
+                dot0 = vfmaq_f32(dot0, x, x);
+            }
+
+            (vminvq_f32(min0), vmaxvq_f32(max0), vaddvq_f32(dot0))
+        }
+    } else {
+        (f32::MAX, f32::MIN, 0.0)
+    };
+
+    for &x in tail {
+        min = x.min(min);
+        max = x.max(max);
+        dot = x.mul_add(x, dot);
+    }
+
+    BasicVectorStats {
+        min,
+        max,
+        l2_norm_sq: dot,
+    }
+}
 
 pub fn compute_vector_stats(vector: &[f32]) -> VectorStats {
     let tail_split = vector.len() & !3;

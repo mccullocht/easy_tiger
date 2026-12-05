@@ -100,6 +100,32 @@ impl Default for Kernel {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct BasicVectorStats {
+    min: f32,
+    max: f32,
+    l2_norm_sq: f32,
+}
+
+impl BasicVectorStats {
+    fn new(k: Kernel, value: &[f32]) -> Self {
+        if value.is_empty() {
+            return Self {
+                l2_norm_sq: 1.0,
+                ..Default::default()
+            };
+        }
+
+        match k {
+            Kernel::Scalar => scalar::compute_basic_vector_stats(value),
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => aarch64::compute_basic_vector_stats(value),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512 => unsafe { x86_64::compute_basic_vector_stats_avx512(value) },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct VectorStats {
     min: f32,
     max: f32,
@@ -125,6 +151,14 @@ impl VectorStats {
             Kernel::Avx512 => unsafe { x86_64::compute_vector_stats_avx512(value) },
         }
     }
+}
+
+fn assert_f16_component_range(min: f32, max: f32) {
+    // The quantization interval is stored as f16 so the component range must fit in f16.
+    assert!(
+        f16::from_f32(min).is_finite() && f16::from_f32(max).is_finite(),
+        "vector component range [{min}, {max}] is not representable as f16"
+    );
 }
 
 fn optimize_interval(k: Kernel, vector: &[f32], stats: &VectorStats, bits: usize) -> (f32, f32) {
@@ -246,14 +280,14 @@ impl PrimaryVectorHeader {
     const LEN: usize =
         std::mem::size_of::<f32>() + std::mem::size_of::<u32>() + std::mem::size_of::<f16>() * 4;
 
-    fn new(stats: VectorStats) -> Self {
+    fn new(l2_norm: f32, lower: f32, upper: f32) -> Self {
         Self {
-            l2_norm: stats.l2_norm_sq.sqrt(),
+            l2_norm,
             component_sum: 0,
             perpendicular_error_term: 0.0,
             parallel_error_term: 0.0,
-            lower: stats.min,
-            upper: stats.max,
+            lower,
+            upper,
         }
     }
 
@@ -497,16 +531,31 @@ impl<const B: usize> TurboPrimaryCoder<B> {
 
     fn encode_parts_to(k: Kernel, vector: &[f32], out: &mut [u8]) -> PrimaryVectorHeader {
         crate::assert_finite_vector(vector);
-        let stats = VectorStats::new(k, vector);
-        // The quantization interval is stored as f16 so the component range must fit in f16.
-        assert!(
-            f16::from_f32(stats.min).is_finite() && f16::from_f32(stats.max).is_finite(),
-            "vector component range [{}, {}] is not representable as f16",
-            stats.min,
-            stats.max
-        );
-        let mut header = PrimaryVectorHeader::new(stats);
-        (header.lower, header.upper) = optimize_interval(k, vector, &stats, B);
+        let (l2_norm_sq, lower, upper) = if B >= 8 {
+            // At 8 bits the optimized interval barely improves on min/max but is expensive to
+            // compute, and interval optimization makes encoding unstable across round trips.
+            // Skip computing mean/std_dev since quantization bounds come directly from min/max.
+            let stats = BasicVectorStats::new(k, vector);
+            assert_f16_component_range(stats.min, stats.max);
+            let (lower, upper) = if stats.min >= stats.max {
+                (stats.min, stats.min)
+            } else {
+                (stats.min, stats.max)
+            };
+            // The interval bounds are stored as f16, so round them here to keep the values used to
+            // quantize the vector consistent with the values a caller sees when decoding it.
+            (
+                stats.l2_norm_sq,
+                f16::from_f32(lower).to_f32(),
+                f16::from_f32(upper).to_f32(),
+            )
+        } else {
+            let stats = VectorStats::new(k, vector);
+            assert_f16_component_range(stats.min, stats.max);
+            let (lower, upper) = optimize_interval(k, vector, &stats, B);
+            (stats.l2_norm_sq, lower, upper)
+        };
+        let mut header = PrimaryVectorHeader::new(l2_norm_sq.sqrt(), lower, upper);
 
         let terms = VectorEncodeTerms::from_primary::<B>(&header);
         let quant_stats = match k {
@@ -521,8 +570,8 @@ impl<const B: usize> TurboPrimaryCoder<B> {
         header.component_sum = quant_stats.primary_component_sum;
         // A zero-norm (zero) vector has no error terms; guard the division and the sqrt domain
         // (fp cancellation can also drive `perp_error_sq` slightly negative for finite inputs).
-        let inv_norm_sq = if stats.l2_norm_sq > 0.0 {
-            stats.l2_norm_sq.recip()
+        let inv_norm_sq = if l2_norm_sq > 0.0 {
+            l2_norm_sq.recip()
         } else {
             0.0
         };

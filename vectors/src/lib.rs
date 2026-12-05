@@ -26,12 +26,23 @@ use crate::rotate::Rotator;
 #[inline]
 #[track_caller]
 pub(crate) fn assert_finite_vector(vector: &[f32]) {
-    if let Some(index) = vector.iter().position(|v| !v.is_finite()) {
-        panic!(
-            "non-finite vector component at index {index}: {}",
-            vector[index]
-        );
+    if !vector.iter().fold(true, |acc, &v| acc & v.is_finite()) {
+        panic_non_finite_vector(vector);
     }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_non_finite_vector(vector: &[f32]) -> ! {
+    let index = vector
+        .iter()
+        .position(|v| !v.is_finite())
+        .expect("non-finite component");
+    panic!(
+        "non-finite vector component at index {index}: {}",
+        vector[index]
+    );
 }
 
 /// Coerce a non-finite distance to a finite fallback.

@@ -4,13 +4,14 @@
 
 use std::arch::aarch64::{
     float32x4_t, uint8x16_t, uint8x16x4_t, uint32x4_t, vaddlvq_u8, vaddlvq_u16, vaddq_f32,
-    vaddq_f64, vaddq_u16, vaddq_u32, vaddvq_f32, vaddvq_u32, vandq_u8, vandq_u32, vcntq_u8,
-    vcvt_f64_f32, vcvt_high_f64_f32, vcvtaq_u32_f32, vcvtq_f32_u32, vdivq_f32, vdotq_u32,
-    vdupq_n_f32, vdupq_n_f64, vdupq_n_s8, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vextq_f64,
-    vfmaq_f32, vfmaq_f64, vget_low_f32, vgetq_lane_f64, vld1q_f32, vld1q_u8, vld1q_u8_x4,
-    vmaxq_f32, vmaxvq_f32, vminq_f32, vminvq_f32, vmulq_f32, vmulq_f64, vorrq_u8, vpaddlq_u8,
-    vqtbl1q_u8, vqtbl4q_u8, vreinterpretq_u8_u32, vreinterpretq_u32_u8, vrndaq_f32, vshlq_u8,
-    vshrq_n_u8, vshrq_n_u32, vst1q_f32, vst1q_u8, vsubq_f32, vsubq_f64,
+    vaddq_f64, vaddq_u16, vaddq_u32, vaddvq_f32, vaddvq_s32, vaddvq_u32, vandq_u8, vandq_u32,
+    vcntq_u8, vcvt_f64_f32, vcvt_high_f64_f32, vcvtaq_u32_f32, vcvtq_f32_u32, vdivq_f32, vdotq_s32,
+    vdotq_u32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s8, vdupq_n_s32, vdupq_n_u8, vdupq_n_u16,
+    vdupq_n_u32, veorq_u8, vextq_f64, vfmaq_f32, vfmaq_f64, vget_low_f32, vgetq_lane_f64,
+    vld1q_f32, vld1q_s8, vld1q_u8, vld1q_u8_x4, vmaxq_f32, vmaxvq_f32, vminq_f32, vminvq_f32,
+    vmulq_f32, vmulq_f64, vorrq_u8, vpaddlq_u8, vqtbl1q_u8, vqtbl4q_u8, vreinterpretq_u8_s8,
+    vreinterpretq_u8_u32, vreinterpretq_u32_u8, vrndaq_f32, vshlq_u8, vshrq_n_u8, vshrq_n_u32,
+    vst1q_f32, vst1q_u8, vsubq_f32, vsubq_f64,
 };
 
 use crate::lvq::{TurboPrimaryVector, VectorEncodeTerms, scalar};
@@ -334,6 +335,40 @@ impl PrimaryStatsAccumulator {
     fn residual_ip(&self) -> f32 {
         unsafe { vaddvq_f32(self.residual_ip) }
     }
+}
+
+#[target_feature(enable = "dotprod")]
+#[inline]
+unsafe fn encode_i8_bytes_neon(vector: &[i8], out: &mut [u8]) -> (u32, u32) {
+    assert_eq!(vector.len(), out.len());
+    let len16 = vector.len() & !15;
+    let sign_mask = vdupq_n_u8(0x80);
+    let ones = vdupq_n_u8(1);
+    let mut sum_acc = vdupq_n_u32(0);
+    let mut sq_acc = vdupq_n_s32(0);
+
+    for i in (0..len16).step_by(16) {
+        let x = vld1q_s8(vector.as_ptr().add(i));
+        let q = veorq_u8(vreinterpretq_u8_s8(x), sign_mask);
+        vst1q_u8(out.as_mut_ptr().add(i), q);
+        sum_acc = vdotq_u32(sum_acc, q, ones);
+        sq_acc = vdotq_s32(sq_acc, x, x);
+    }
+
+    let mut component_sum = vaddvq_u32(sum_acc);
+    let mut l2_norm_sq = vaddvq_s32(sq_acc) as u32;
+
+    if len16 < vector.len() {
+        let (tsum, tsq) = scalar::encode_i8_bytes(&vector[len16..], &mut out[len16..]);
+        component_sum += tsum;
+        l2_norm_sq += tsq;
+    }
+
+    (component_sum, l2_norm_sq)
+}
+
+pub fn encode_i8_bytes(vector: &[i8], out: &mut [u8]) -> (u32, u32) {
+    unsafe { encode_i8_bytes_neon(vector, out) }
 }
 
 pub fn primary_quantize_and_pack<const B: usize>(

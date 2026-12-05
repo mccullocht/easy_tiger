@@ -167,6 +167,36 @@ pub fn prepare_vector_from_i8(
     out
 }
 
+/// Encode a raw `i8` vector directly into the [`F32VectorCoding::TLVQ8`] format without
+/// round-tripping through `f32`.
+///
+/// Components are mapped bijectively from `[-128, 127]` to `[0, 255]` by flipping the sign bit.
+/// * For [`VectorSimilarity::Euclidean`], bounds are fixed to `[-128.0, 127.0]` (exact in `f16`),
+///   so quantization and decoding are lossless with zero residual error terms.
+/// * For [`VectorSimilarity::Dot`], bounds are scaled by the vector's L2 norm
+///   (`[-128.0 / norm, 127.0 / norm]`, rounded to `f16`) with `l2_norm = 1.0` so the encoded
+///   vector represents the unit-normalized vector, and residual error terms from `f16` bound
+///   rounding are computed analytically. Zero vectors keep `l2_norm = 0.0`.
+///
+/// No centering or random rotation is applied.
+pub fn encode_i8_as_tlvq8(vector: &[i8], similarity: VectorSimilarity) -> Vec<u8> {
+    lvq::encode_i8(vector, similarity)
+}
+
+/// Create a [`QueryVectorDistance`] for [`F32VectorCoding::TLVQ8`] documents from a raw `i8` query
+/// vector, encoding the query directly as `TLVQ8` (as in [`encode_i8_as_tlvq8`]) and delegating
+/// to the `TLVQ8` query distance implementation without round-tripping through `f32`.
+///
+/// No centering or random rotation is applied.
+pub fn tlvq8_query_distance_from_i8(
+    similarity: VectorSimilarity,
+    query: &[i8],
+) -> Box<dyn QueryVectorDistance> {
+    Box::new(lvq::TurboPrimaryQueryDistance::<8>::from_i8(
+        similarity, query,
+    ))
+}
+
 /// Functions used for to compute the distance between two vectors.
 ///
 /// There is no dedicated cosine function: cosine distance is [`Self::Dot`] over l2-normalized

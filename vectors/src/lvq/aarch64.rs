@@ -17,9 +17,9 @@ use std::arch::aarch64::{
 use crate::lvq::{TurboPrimaryVector, VectorEncodeTerms, scalar};
 use crate::packing::{self, TURBO_BLOCK_SIZE};
 
-use super::{BasicVectorStats, LAMBDA, MINIMUM_MSE_GRID, QuantizationStats, VectorStats};
+use super::{LAMBDA, MINIMUM_MSE_GRID, QuantizationStats, VectorStats};
 
-pub fn compute_basic_vector_stats(vector: &[f32]) -> BasicVectorStats {
+pub fn compute_basic_vector_stats(vector: &[f32]) -> VectorStats {
     let (head, tail) = vector.as_chunks::<4>();
     let (mut min, mut max, mut dot) = if !head.is_empty() {
         unsafe {
@@ -85,10 +85,11 @@ pub fn compute_basic_vector_stats(vector: &[f32]) -> BasicVectorStats {
         dot = x.mul_add(x, dot);
     }
 
-    BasicVectorStats {
+    VectorStats {
         min,
         max,
         l2_norm_sq: dot,
+        ..Default::default()
     }
 }
 

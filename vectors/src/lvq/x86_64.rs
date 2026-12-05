@@ -24,7 +24,7 @@ use std::arch::x86_64::{
 use crate::lvq::{TurboPrimaryVector, VectorEncodeTerms};
 use crate::packing::{self, TURBO_BLOCK_SIZE};
 
-use super::{BasicVectorStats, LAMBDA, MINIMUM_MSE_GRID, QuantizationStats, VectorStats};
+use super::{LAMBDA, MINIMUM_MSE_GRID, QuantizationStats, VectorStats};
 
 /// For an input vector `v` where all values are non-negative, round each value with ties (e.g. 0.5)
 /// rounding away from zero.
@@ -38,7 +38,7 @@ unsafe fn mm512_round_nonnegative_ties_away_zero_ps(v: __m512) -> __m512 {
 }
 
 #[target_feature(enable = "avx512f")]
-pub unsafe fn compute_basic_vector_stats_avx512(vector: &[f32]) -> BasicVectorStats {
+pub unsafe fn compute_basic_vector_stats_avx512(vector: &[f32]) -> VectorStats {
     let (head, tail) = vector.as_chunks::<16>();
     let (mut min, mut max, mut dot) = if !head.is_empty() {
         let mut min0 = _mm512_set1_ps(f32::MAX);
@@ -106,10 +106,11 @@ pub unsafe fn compute_basic_vector_stats_avx512(vector: &[f32]) -> BasicVectorSt
         dot = x.mul_add(x, dot);
     }
 
-    BasicVectorStats {
+    VectorStats {
         min,
         max,
         l2_norm_sq: dot,
+        ..Default::default()
     }
 }
 

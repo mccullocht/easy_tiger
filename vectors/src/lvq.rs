@@ -69,7 +69,9 @@ impl Kernel {
             Self::Avx512 => {
                 use std::arch::is_x86_feature_detected as feature;
                 feature!("avx2")
+                    && feature!("fma")
                     && feature!("avx512f")
+                    && feature!("avx512dq")
                     && feature!("avx512bw")
                     && feature!("avx512vl")
                     && feature!("avx512vpopcntdq")

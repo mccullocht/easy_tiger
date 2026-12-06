@@ -233,17 +233,17 @@ pub unsafe fn optimize_interval_avx512(
     (lower, upper)
 }
 
-#[target_feature(enable = "avx512f,avx512vbmi2")]
+#[target_feature(enable = "avx512f")]
 unsafe fn compute_loss(vector: &[f32], interval: (f32, f32), norm_sq: f64, bits: usize) -> f64 {
-    let a: f64 = interval.0.into();
-    let b: f64 = interval.1.into();
-    let step = (b - a) / ((1 << bits) - 1) as f64;
+    let a = interval.0;
+    let b = interval.1;
+    let step = (b - a) / ((1 << bits) - 1) as f32;
     let step_inv = step.recip();
 
-    let av = _mm512_set1_ps(a as f32);
-    let bv = _mm512_set1_ps(b as f32);
-    let stepv = _mm512_set1_ps(step as f32);
-    let step_invv = _mm512_set1_ps(step_inv as f32);
+    let av = _mm512_set1_ps(a);
+    let bv = _mm512_set1_ps(b);
+    let stepv = _mm512_set1_ps(step);
+    let step_invv = _mm512_set1_ps(step_inv);
     let mut xev = _mm512_set1_ps(0.0);
     let mut ev = _mm512_set1_ps(0.0);
     for c in vector.chunks(16) {

@@ -88,18 +88,20 @@ pub fn optimize_interval_scalar(vector: &[f32], stats: &VectorStats, bits: usize
 }
 
 pub fn compute_loss(vector: &[f32], interval: (f32, f32), norm_sq: f64, bits: usize) -> f64 {
-    let a: f64 = interval.0.into();
-    let b: f64 = interval.1.into();
-    let step = (b - a) / ((1 << bits) - 1) as f64;
+    let a = interval.0;
+    let b = interval.1;
+    let step = (b - a) / ((1 << bits) - 1) as f32;
     let step_inv = step.recip();
-    let mut xe = 0.0;
-    let mut e = 0.0;
-    for xi in vector.iter().copied().map(f64::from) {
-        let xiq = a + step * ((xi.clamp(a, b) - a) * step_inv).round();
+    let mut xe = 0.0f32;
+    let mut e = 0.0f32;
+    for xi in vector.iter().copied() {
+        let xiq = ((xi.clamp(a, b) - a) * step_inv).round().mul_add(step, a);
         let diff = xi - xiq;
-        xe += xi * diff;
-        e += diff * diff;
+        xe = xi.mul_add(diff, xe);
+        e = diff.mul_add(diff, e);
     }
+    let xe = xe as f64;
+    let e = e as f64;
     (1.0 - LAMBDA as f64) * xe * xe / norm_sq + LAMBDA as f64 * e
 }
 

@@ -31,8 +31,10 @@ use super::{LAMBDA, MINIMUM_MSE_GRID, QuantizationStats, VectorStats};
 #[target_feature(enable = "avx512f")]
 #[inline]
 unsafe fn mm512_round_nonnegative_ties_away_zero_ps(v: __m512) -> __m512 {
+    // Use `0.5.next_down()` rather than `0.5` so `0.5.next_down() + 0.5` does not double-round up
+    // to `1.0`, matching `f32::round` on all non-negative inputs in the quantizer range.
     _mm512_roundscale_ps(
-        _mm512_add_ps(v, _mm512_set1_ps(0.5)),
+        _mm512_add_ps(v, _mm512_set1_ps(0.5f32.next_down())),
         _MM_FROUND_TRUNC | _MM_FROUND_NO_EXC,
     )
 }
@@ -285,17 +287,17 @@ pub unsafe fn optimize_interval_avx512(
     (lower, upper)
 }
 
-#[target_feature(enable = "avx512f,avx512vbmi2")]
+#[target_feature(enable = "avx512f")]
 unsafe fn compute_loss(vector: &[f32], interval: (f32, f32), norm_sq: f64, bits: usize) -> f64 {
-    let a: f64 = interval.0.into();
-    let b: f64 = interval.1.into();
-    let step = (b - a) / ((1 << bits) - 1) as f64;
+    let a = interval.0;
+    let b = interval.1;
+    let step = (b - a) / ((1 << bits) - 1) as f32;
     let step_inv = step.recip();
 
-    let av = _mm512_set1_ps(a as f32);
-    let bv = _mm512_set1_ps(b as f32);
-    let stepv = _mm512_set1_ps(step as f32);
-    let step_invv = _mm512_set1_ps(step_inv as f32);
+    let av = _mm512_set1_ps(a);
+    let bv = _mm512_set1_ps(b);
+    let stepv = _mm512_set1_ps(step);
+    let step_invv = _mm512_set1_ps(step_inv);
     let mut xev = _mm512_set1_ps(0.0);
     let mut ev = _mm512_set1_ps(0.0);
     for c in vector.chunks(16) {

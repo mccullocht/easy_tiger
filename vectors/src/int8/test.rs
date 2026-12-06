@@ -83,7 +83,11 @@ fn ref_distance(similarity: VectorSimilarity, a: &[i8], b: &[i8]) -> f64 {
             let ip = ref_inner_product(a, b) as f64;
             let anorm = (ref_inner_product(a, a) as f64).sqrt();
             let bnorm = (ref_inner_product(b, b) as f64).sqrt();
-            (1.0 - ip / (anorm * bnorm)) / 2.0
+            if anorm == 0.0 || bnorm == 0.0 {
+                1.0
+            } else {
+                (1.0 - ip / (anorm * bnorm)) / 2.0
+            }
         }
     }
 }

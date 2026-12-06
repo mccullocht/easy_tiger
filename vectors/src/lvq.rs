@@ -69,7 +69,9 @@ impl Kernel {
             Self::Avx512 => {
                 use std::arch::is_x86_feature_detected as feature;
                 feature!("avx2")
+                    && feature!("fma")
                     && feature!("avx512f")
+                    && feature!("avx512dq")
                     && feature!("avx512bw")
                     && feature!("avx512vl")
                     && feature!("avx512vpopcntdq")
@@ -151,20 +153,43 @@ fn optimize_interval(k: Kernel, vector: &[f32], stats: &VectorStats, bits: usize
     // calls panic when `min > max`, so only enter it with a strictly positive, finite range. A
     // zero-range interval collapses to a point; every component then quantizes to the same code and
     // `VectorEncodeTerms`/`VectorDecodeTerms` guard the resulting zero delta.
-    let (lower, upper) = if stats.min >= stats.max {
-        (stats.min, stats.min)
-    } else if bits >= 8 {
+    if stats.min >= stats.max {
+        let bound = f16::from_f32(stats.min).to_f32();
+        return (bound, bound);
+    }
+    if bits >= 8 {
         // At 8 bits the optimized interval barely improves on min/max but is expensive to compute,
-        // and interval optimization makes encoding unstable across round trips.
-        (stats.min, stats.max)
-    } else {
-        match k {
-            Kernel::Scalar => scalar::optimize_interval_scalar(vector, stats, bits),
-            #[cfg(target_arch = "aarch64")]
-            Kernel::Neon => aarch64::optimize_interval_neon(vector, stats, bits),
-            #[cfg(target_arch = "x86_64")]
-            Kernel::Avx512 => unsafe { x86_64::optimize_interval_avx512(vector, stats, bits) },
+        // and interval optimization makes encoding unstable across round trips. Round the bounds to
+        // f16 and settle to a fixed point so the decoded min/max always round back to the same f16
+        // bounds (needed on narrow-range vectors where `delta < ULP_f16`).
+        let levels = ((1 << bits) - 1) as f32;
+        let mut lower = f16::from_f32(stats.min).to_f32();
+        let mut upper = f16::from_f32(stats.max).to_f32();
+        while upper > lower {
+            let range = upper - lower;
+            let delta_inv = levels / range;
+            let q_min = ((stats.min.clamp(lower, upper) - lower) * delta_inv).round();
+            let q_max = ((stats.max.clamp(lower, upper) - lower) * delta_inv).round();
+            if q_min == 0.0 && q_max == levels {
+                break;
+            }
+            let delta = range / levels;
+            let next_lower = f16::from_f32(q_min.mul_add(delta, lower)).to_f32();
+            let next_upper = f16::from_f32(q_max.mul_add(delta, lower)).to_f32();
+            if next_lower == lower && next_upper == upper {
+                break;
+            }
+            lower = next_lower;
+            upper = next_upper;
         }
+        return (lower, upper);
+    }
+    let (lower, upper) = match k {
+        Kernel::Scalar => scalar::optimize_interval_scalar(vector, stats, bits),
+        #[cfg(target_arch = "aarch64")]
+        Kernel::Neon => aarch64::optimize_interval_neon(vector, stats, bits),
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx512 => unsafe { x86_64::optimize_interval_avx512(vector, stats, bits) },
     };
     // The interval bounds are stored as f16, so round them here to keep the values used to
     // quantize the vector consistent with the values a caller sees when decoding it.

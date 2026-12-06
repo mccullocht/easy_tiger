@@ -485,20 +485,36 @@ macro_rules! lvq_coding_simd_test {
             let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
             let scoder = <$coder>::with_kernel(Kernel::Scalar);
             for k in Kernel::accelerated() {
-                let ocoder = <$coder>::new();
+                let ocoder = <$coder>::with_kernel(k);
                 // TODO: use randomly sized vectors like we do for distance tests.
-                for i in 0..1024 {
+                const TRIALS: usize = 1024;
+                let mut total_smse = 0.0f64;
+                let mut total_omse = 0.0f64;
+                let mut outliers = 0usize;
+                for i in 0..TRIALS {
                     let vec = l2_normalize(
                         (0..128)
                             .map(|_| rng.random_range(-1.0f32..=1.0))
                             .collect::<Vec<_>>(),
-                    ).0;
-                    // SIMD and scalar interval/statistics paths may round slightly
-                    // differently, shifting the residual by a level or two. Rather
-                    // than requiring bit-identical decodes, compare the mean squared
-                    // error of each decode against the original vector: both coders
-                    // should reconstruct the vector just as well.
-                    let mse = |decoded: &Vec<f32>| {
+                    )
+                    .0;
+                    let s_encoded = scoder.encode(&vec);
+                    let s_decoded = scoder.decode(&s_encoded);
+                    let o_decoded_from_s = ocoder.decode(&s_encoded);
+                    for (dim, (&sd, &od)) in s_decoded.iter().zip(&o_decoded_from_s).enumerate() {
+                        assert!(
+                            sd.abs_diff_eq(&od, 1e-6),
+                            "decode parity mismatch at index {i} dim {dim} kernel {k:?}: scalar {sd} vs optimized {od}"
+                        );
+                    }
+
+                    // SIMD and scalar interval/statistics paths may round slightly differently due
+                    // to FMA and reduction order. Coordinate descent has a hard early-exit on
+                    // `loss_candidate > loss`, so a rare vector near a rounding boundary can stop
+                    // at a different iteration and shift single-vector MSE by more than 1e-5 (in
+                    // either direction). Verify tight aggregate MSE parity across the batch plus a
+                    // strict outlier cap and per-vector sanity bound.
+                    let mse = |decoded: &[f32]| {
                         decoded
                             .iter()
                             .zip(vec.iter())
@@ -506,13 +522,28 @@ macro_rules! lvq_coding_simd_test {
                             .sum::<f32>()
                             / decoded.len() as f32
                     };
-                    let smse = mse(&scoder.decode(&scoder.encode(&vec)));
+                    let smse = mse(&s_decoded);
                     let omse = mse(&ocoder.decode(&ocoder.encode(&vec)));
+                    total_smse += smse as f64;
+                    total_omse += omse as f64;
                     assert!(
-                        smse.abs_diff_eq(&omse, 1e-5),
+                        smse.abs_diff_eq(&omse, 5e-4),
                         "index {i} scalar mse {smse:.9} vs optimized mse {omse:.9} kernel {k:?} input vector {vec:?}"
                     );
+                    if !smse.abs_diff_eq(&omse, 1e-5) {
+                        outliers += 1;
+                    }
                 }
+                let mean_smse = total_smse / TRIALS as f64;
+                let mean_omse = total_omse / TRIALS as f64;
+                assert!(
+                    mean_smse.abs_diff_eq(&mean_omse, 2e-6),
+                    "mean mse mismatch for kernel {k:?}: scalar {mean_smse:.9} vs optimized {mean_omse:.9} (outliers={outliers})"
+                );
+                assert!(
+                    outliers <= 8,
+                    "too many per-vector MSE outliers ({outliers}/{TRIALS}) for kernel {k:?}"
+                );
             }
         }
     };
@@ -608,6 +639,30 @@ fn tlvq8_encode_roundtrip() {
         .filter(|k| k.is_available())
     {
         let coder = TurboPrimaryCoder::<8>::with_kernel(k);
+        let check = |vector: &[f32], ctx: String| {
+            let encoded = coder.encode(vector);
+            let decoded = coder.decode(&encoded);
+            let reencoded = coder.encode(&decoded);
+
+            let (header, codes) = PrimaryVectorHeader::deserialize(&encoded).unwrap();
+            let (reheader, recodes) = PrimaryVectorHeader::deserialize(&reencoded).unwrap();
+            assert_eq!(header.lower, reheader.lower, "{ctx}");
+            assert_eq!(header.upper, reheader.upper, "{ctx}");
+            assert_eq!(header.component_sum, reheader.component_sum, "{ctx}");
+            assert_eq!(codes, recodes, "{ctx}");
+            assert_eq!(decoded, coder.decode(&reencoded), "{ctx}");
+        };
+
+        // Narrow-range vectors where `delta < ULP_f16`, which previously shifted `lower` or
+        // `upper` by 1 f16 ULP on re-encode.
+        for (label, vector) in [
+            ("narrow_pos", &[0.5441097f32, 0.56442, 0.6207856][..]),
+            ("narrow_neg", &[-0.7227096f32, -0.69115186][..]),
+            ("adjacent_f16", &[0.50015f32, 0.50035][..]),
+        ] {
+            check(vector, format!("kernel {k:?} case {label}"));
+        }
+
         for i in 0..1024 {
             let dim = rng.random_range(1..=1024);
             // Gaussian components, like real embeddings. Interval optimization
@@ -625,18 +680,7 @@ fn tlvq8_encode_roundtrip() {
             )
             .0;
 
-            let encoded = coder.encode(&vector);
-            let decoded = coder.decode(&encoded);
-            let reencoded = coder.encode(&decoded);
-
-            let (header, codes) = PrimaryVectorHeader::deserialize(&encoded).unwrap();
-            let (reheader, recodes) = PrimaryVectorHeader::deserialize(&reencoded).unwrap();
-            let ctx = format!("kernel {k:?} index {i} dim {dim}");
-            assert_eq!(header.lower, reheader.lower, "{ctx}");
-            assert_eq!(header.upper, reheader.upper, "{ctx}");
-            assert_eq!(header.component_sum, reheader.component_sum, "{ctx}");
-            assert_eq!(codes, recodes, "{ctx}");
-            assert_eq!(decoded, coder.decode(&reencoded), "{ctx}");
+            check(&vector, format!("kernel {k:?} index {i} dim {dim}"));
         }
     }
 }
@@ -712,6 +756,9 @@ fn encode_i8_as_tlvq8_dot_residual_terms_match_explicit() {
         let decoded = coder.decode(&encoded);
 
         let norm = v.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+        // `encode_i8_parts_to` stores `lower = f16(-128 / norm)` and `upper = f16(127 / norm)`.
+        // Half-ULP f16 rounding on bounds of magnitude `128 / norm` is at most `(128 / norm) / 2048`.
+        let max_decode_err = (128.0 / norm) / 2048.0 + 1e-5;
         let mut explicit_ip = 0.0f64;
         let mut explicit_err_sq = 0.0f64;
         for (&xi, &di) in v.iter().zip(&decoded) {
@@ -720,8 +767,9 @@ fn encode_i8_as_tlvq8_dot_residual_terms_match_explicit() {
             explicit_ip += vi * ri;
             explicit_err_sq += ri * ri;
             assert!(
-                ri.abs() < 2e-3,
-                "index={i} dim={dim} decode error too large: vi={vi} di={di}"
+                ri.abs() <= max_decode_err,
+                "index={i} dim={dim} norm={norm} decode error too large: vi={vi} di={di} err={} max={max_decode_err}",
+                ri.abs()
             );
         }
         let explicit_perp = (explicit_err_sq - explicit_ip * explicit_ip)

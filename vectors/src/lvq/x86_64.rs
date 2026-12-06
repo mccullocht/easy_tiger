@@ -31,8 +31,10 @@ use super::{LAMBDA, MINIMUM_MSE_GRID, QuantizationStats, VectorStats};
 #[target_feature(enable = "avx512f")]
 #[inline]
 unsafe fn mm512_round_nonnegative_ties_away_zero_ps(v: __m512) -> __m512 {
+    // Use `0.5.next_down()` rather than `0.5` so `0.5.next_down() + 0.5` does not double-round up
+    // to `1.0`, matching `f32::round` on all non-negative inputs in the quantizer range.
     _mm512_roundscale_ps(
-        _mm512_add_ps(v, _mm512_set1_ps(0.5)),
+        _mm512_add_ps(v, _mm512_set1_ps(0.5f32.next_down())),
         _MM_FROUND_TRUNC | _MM_FROUND_NO_EXC,
     )
 }

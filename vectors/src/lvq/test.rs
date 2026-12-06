@@ -593,6 +593,30 @@ fn tlvq8_encode_roundtrip() {
         .filter(|k| k.is_available())
     {
         let coder = TurboPrimaryCoder::<8>::with_kernel(k);
+        let check = |vector: &[f32], ctx: String| {
+            let encoded = coder.encode(vector);
+            let decoded = coder.decode(&encoded);
+            let reencoded = coder.encode(&decoded);
+
+            let (header, codes) = PrimaryVectorHeader::deserialize(&encoded).unwrap();
+            let (reheader, recodes) = PrimaryVectorHeader::deserialize(&reencoded).unwrap();
+            assert_eq!(header.lower, reheader.lower, "{ctx}");
+            assert_eq!(header.upper, reheader.upper, "{ctx}");
+            assert_eq!(header.component_sum, reheader.component_sum, "{ctx}");
+            assert_eq!(codes, recodes, "{ctx}");
+            assert_eq!(decoded, coder.decode(&reencoded), "{ctx}");
+        };
+
+        // Narrow-range vectors where `delta < ULP_f16`, which previously shifted `lower` or
+        // `upper` by 1 f16 ULP on re-encode.
+        for (label, vector) in [
+            ("narrow_pos", &[0.5441097f32, 0.56442, 0.6207856][..]),
+            ("narrow_neg", &[-0.7227096f32, -0.69115186][..]),
+            ("adjacent_f16", &[0.50015f32, 0.50035][..]),
+        ] {
+            check(vector, format!("kernel {k:?} case {label}"));
+        }
+
         for i in 0..1024 {
             let dim = rng.random_range(1..=1024);
             // Gaussian components, like real embeddings. Interval optimization
@@ -610,18 +634,7 @@ fn tlvq8_encode_roundtrip() {
             )
             .0;
 
-            let encoded = coder.encode(&vector);
-            let decoded = coder.decode(&encoded);
-            let reencoded = coder.encode(&decoded);
-
-            let (header, codes) = PrimaryVectorHeader::deserialize(&encoded).unwrap();
-            let (reheader, recodes) = PrimaryVectorHeader::deserialize(&reencoded).unwrap();
-            let ctx = format!("kernel {k:?} index {i} dim {dim}");
-            assert_eq!(header.lower, reheader.lower, "{ctx}");
-            assert_eq!(header.upper, reheader.upper, "{ctx}");
-            assert_eq!(header.component_sum, reheader.component_sum, "{ctx}");
-            assert_eq!(codes, recodes, "{ctx}");
-            assert_eq!(decoded, coder.decode(&reencoded), "{ctx}");
+            check(&vector, format!("kernel {k:?} index {i} dim {dim}"));
         }
     }
 }

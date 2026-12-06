@@ -824,7 +824,9 @@ mod test {
                 println!("SEED {seed:#016x}");
                 let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
                 for i in 0..1024 {
-                    let dim = rng.random_range(128..=256);
+                    // Keep dimensions a multiple of 8 so sub-byte packed formats (1/2/4-bit) have
+                    // no trailing zero-code padding bits.
+                    let dim = rng.random_range(16..=32) * 8;
                     let a = (0..dim)
                         .map(|_| rng.random_range(-1.0f32..=1.0))
                         .collect::<Vec<_>>();

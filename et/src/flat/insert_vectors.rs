@@ -61,7 +61,7 @@ pub fn insert_vectors(
         ));
     }
 
-    let coder = config.format.coder();
+    let coder = config.format.coder(config.dimensions.get());
     let batch_size = config.block_size.get();
     let progress = progress_bar(count, "inserting vectors");
 
@@ -70,7 +70,6 @@ pub fn insert_vectors(
         let block = posting_block::encode_f32(
             (batch_start..batch_end).map(|i| (i as i64, &f32_vectors[i])),
             coder.as_ref(),
-            config.dimensions.get(),
         );
         let txn = connection.begin_transaction(None)?;
         txn.open_record_cursor(&table_name)?

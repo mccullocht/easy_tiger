@@ -86,12 +86,11 @@ pub fn recall(
         "must provide recall args",
     ))?;
 
-    let rotator = args.rotation.rotator(doc_vectors.elem_stride());
-    let centers = args
-        .centers
-        .load(doc_vectors.elem_stride(), rotator.as_ref())?;
+    let dims = doc_vectors.elem_stride();
+    let rotator = args.rotation.rotator(dims);
+    let centers = args.centers.load(dims, rotator.as_ref())?;
 
-    let coder = args.format.coder();
+    let coder = args.format.coder(dims);
     let num_centers = centers.as_ref().map_or(1, |cs| cs.len());
 
     let query_scorers = (0..query_limit)
@@ -105,7 +104,7 @@ pub fn recall(
                     let query = vectors::prepare_vector(&query, None, false, center);
                     if args.quantize_query {
                         args.format
-                            .query_distance_symmetric(args.similarity, coder.encode(&query))
+                            .query_distance_symmetric(args.similarity, dims, coder.encode(&query))
                             .expect("supports symmetric distance")
                     } else {
                         args.format
@@ -133,8 +132,7 @@ pub fn recall(
         docs: Vec<TileDoc>,
     }
 
-    let dims = doc_vectors.elem_stride();
-    let encoded_len = coder.byte_len(dims);
+    let encoded_len = coder.byte_len();
     let tile_count = doc_vectors.len().div_ceil(DOC_TILE_SIZE);
     let pb = progress_bar(doc_vectors.len(), "scoring");
     (0..tile_count).into_par_iter().for_each_init(

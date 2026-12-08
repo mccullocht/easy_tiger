@@ -179,11 +179,11 @@ where
         let dim = self.index.config().dimensions.get();
         let centroid = self.index.config().centroid.clone();
         let nav_coder = self.index.nav_table().new_coder();
-        let mut nav_vector = vec![0u8; nav_coder.byte_len(dim)];
+        let mut nav_vector = vec![0u8; nav_coder.byte_len()];
         let mut sum = vec![0.0; dim];
         let mut vector_f32 = vec![0.0f32; dim];
         let mut quantized_vectors = if self.options.memory_quantized_vectors {
-            Some(MmapMut::map_anon(nav_coder.byte_len(dim) * self.vectors.len()).unwrap())
+            Some(MmapMut::map_anon(nav_coder.byte_len() * self.vectors.len()).unwrap())
         } else {
             None
         };
@@ -193,7 +193,7 @@ where
 
         let mut rerank = if let Some(rerank_table) = self.index.rerank_table() {
             let rerank_coder = rerank_table.new_coder();
-            let rerank_vector = vec![0u8; rerank_coder.byte_len(dim)];
+            let rerank_vector = vec![0u8; rerank_coder.byte_len()];
             let rerank_cursor = self
                 .connection
                 .new_bulk_load_cursor::<i64, Vec<u8>>(rerank_table.name(), None)?;
@@ -225,7 +225,7 @@ where
         self.quantized_vectors = quantized_vectors.map(|m| {
             DerefVectorStore::with_stride(
                 m.make_read_only().unwrap(),
-                NonZero::new(nav_coder.byte_len(dim)).unwrap(),
+                NonZero::new(nav_coder.byte_len()).unwrap(),
             )
             .unwrap()
         });
@@ -450,7 +450,11 @@ where
     ) -> Result<()> {
         let vertex_vector = vector_store.get(vertex_id as i64).unwrap()?.to_vec();
         let vertex_dist_fn = vector_format
-            .query_distance_symmetric(self.index.config().similarity, &vertex_vector)
+            .query_distance_symmetric(
+                self.index.config().similarity,
+                self.index.config().dimensions.get(),
+                &vertex_vector,
+            )
             .expect("supports symmetric distance");
         let limit = self.index.config().index_search_params.beam_width.get();
         for in_flight_vertex in in_flight.filter(|v| *v != vertex_id) {
@@ -698,11 +702,13 @@ impl<D: VectorStore<Elem = f16> + Send + Sync> GraphVectorIndex
 
     fn nav_vectors(&self) -> Result<Self::VectorStore<'_>> {
         let centroid: Option<Arc<[f32]>> = self.config().centroid.as_deref().map(Arc::from);
+        let dimensions = self.config().dimensions.get();
         if let Some(s) = self.0.quantized_vectors.as_ref() {
             Ok(BulkLoadGraphVectorStore::Memory(
                 s,
                 self.config().similarity,
                 self.config().nav_format,
+                dimensions,
                 centroid,
             ))
         } else {
@@ -710,6 +716,7 @@ impl<D: VectorStore<Elem = f16> + Send + Sync> GraphVectorIndex
                 self.1.open_record_cursor(self.0.index.nav_table().name())?,
                 self.config().similarity,
                 self.config().nav_format,
+                dimensions,
                 centroid,
             )))
         }
@@ -724,6 +731,7 @@ impl<D: VectorStore<Elem = f16> + Send + Sync> GraphVectorIndex
                     c,
                     self.0.index.config().similarity,
                     t.format(),
+                    t.dimensions(),
                     centroid,
                 ))
             })
@@ -808,6 +816,7 @@ enum BulkLoadGraphVectorStore<'a> {
         &'a DerefVectorStore<u8, memmap2::Mmap>,
         VectorSimilarity,
         F32VectorCoding,
+        usize,
         Option<Arc<[f32]>>,
     ),
 }
@@ -816,28 +825,35 @@ impl GraphVectorStore for BulkLoadGraphVectorStore<'_> {
     fn format(&self) -> F32VectorCoding {
         match self {
             Self::Cursor(c) => c.format(),
-            Self::Memory(_, _, f, _) => *f,
+            Self::Memory(_, _, f, _, _) => *f,
+        }
+    }
+
+    fn dimensions(&self) -> usize {
+        match self {
+            Self::Cursor(c) => c.dimensions(),
+            Self::Memory(_, _, _, d, _) => *d,
         }
     }
 
     fn similarity(&self) -> VectorSimilarity {
         match self {
             Self::Cursor(c) => c.similarity(),
-            Self::Memory(_, s, _, _) => *s,
+            Self::Memory(_, s, _, _, _) => *s,
         }
     }
 
     fn centroid(&self) -> Option<&[f32]> {
         match self {
             Self::Cursor(c) => c.centroid(),
-            Self::Memory(_, _, _, c) => c.as_deref(),
+            Self::Memory(_, _, _, _, c) => c.as_deref(),
         }
     }
 
     fn get(&mut self, vertex_id: i64) -> Option<Result<&[u8]>> {
         match self {
             Self::Cursor(c) => c.get(vertex_id),
-            Self::Memory(m, _, _, _) => {
+            Self::Memory(m, _, _, _, _) => {
                 if vertex_id >= 0 && (vertex_id as usize) < m.len() {
                     Some(Ok(&m[vertex_id as usize]))
                 } else {

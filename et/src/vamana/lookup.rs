@@ -59,11 +59,13 @@ pub fn lookup(connection: Arc<Connection>, index_name: &str, args: LookupArgs) -
     }
 
     if args.vector {
+        let nav_table = index.nav_table();
         let mut vectors = CursorVectorStore::new(
-            txn.open_record_cursor(index.nav_table().name())?,
+            txn.open_record_cursor(nav_table.name())?,
             index.config().similarity,
-            index.nav_table().format(),
-            index.nav_table().centroid().map(std::sync::Arc::from),
+            nav_table.format(),
+            nav_table.dimensions(),
+            nav_table.centroid().map(std::sync::Arc::from),
         );
         match vectors.get(args.id) {
             None => {
@@ -74,7 +76,7 @@ pub fn lookup(connection: Arc<Connection>, index_name: &str, args: LookupArgs) -
             }
             Some(Ok(v)) => {
                 if args.print_full_vector {
-                    let coder = index.nav_table().format().coder();
+                    let coder = nav_table.new_coder();
                     let vector = coder.decode(v);
                     println!("vector: {vector:?}");
                 } else {
@@ -101,6 +103,7 @@ fn print_scored_edges(
         txn.open_record_cursor(table.name())?,
         index.config().similarity,
         table.format(),
+        table.dimensions(),
         table.centroid().map(Arc::from),
     );
 

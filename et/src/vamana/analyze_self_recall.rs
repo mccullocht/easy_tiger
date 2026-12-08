@@ -54,8 +54,7 @@ pub fn analyze_self_recall(
 
     // Get the high-fidelity vector table (rerank if available, else nav).
     let hi_table = index.high_fidelity_table();
-    let hi_format = hi_table.format();
-    let hi_coder = hi_format.coder();
+    let hi_coder = hi_table.new_coder();
 
     // Build the list of vertex IDs to analyze.
     let vertex_ids: Vec<i64> = if args.ids.is_empty() {

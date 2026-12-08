@@ -71,24 +71,33 @@ impl Header {
     }
 }
 
+const fn encoded_byte_len(dimensions: usize) -> usize {
+    dimensions.div_ceil(4) + Header::LEN
+}
+
 /// Coder for QuiVer format.
 ///
 /// The stored encoding contains 2 bits for every dimension packed into bytes.
 ///
 /// The vector begins with additional terms defined by the `Header` struct.
-struct Coder<K: Kernel>(K);
+struct Coder<K: Kernel> {
+    kernel: K,
+    dimensions: usize,
+}
 
 impl<K: Kernel> F32VectorCoder for Coder<K> {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
+        assert_eq!(vector.len(), self.dimensions);
+        assert_eq!(out.len(), self.byte_len());
         crate::assert_finite_vector(vector);
-        let tau = self.0.tau(vector);
+        let tau = self.kernel.tau(vector);
         assert!(tau.is_finite(), "vector magnitude is not finite");
 
         let (header_bytes, vector_bytes) = Header::split_mut(out);
-        let (weak_sum, strong_sum, strong_count) = self.0.quantize(vector, tau, vector_bytes);
+        let (weak_sum, strong_sum, strong_count) = self.kernel.quantize(vector, tau, vector_bytes);
         // A constant vector has every `|d| == tau`, so no component is strong (or, mirrored, all
         // are); guard both means against a 0/0 that would persist a NaN in the header.
-        let weak_count = vector.len() - strong_count as usize;
+        let weak_count = self.dimensions - strong_count as usize;
         let header = Header {
             weak: if weak_count > 0 {
                 weak_sum / weak_count as f32
@@ -105,11 +114,13 @@ impl<K: Kernel> F32VectorCoder for Coder<K> {
         header.encode(header_bytes);
     }
 
-    fn byte_len(&self, dimensions: usize) -> usize {
-        dimensions.div_ceil(4) + Header::LEN
+    fn byte_len(&self) -> usize {
+        encoded_byte_len(self.dimensions)
     }
 
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]) {
+        assert_eq!(encoded.len(), self.byte_len());
+        assert_eq!(out.len(), self.dimensions);
         let (header_bytes, vector_bytes) = Header::split(encoded);
         let header = Header::decode(header_bytes);
         let decode_table = [-header.weak, -header.strong, header.weak, header.strong];
@@ -118,8 +129,8 @@ impl<K: Kernel> F32VectorCoder for Coder<K> {
         }
     }
 
-    fn dimensions(&self, byte_len: usize) -> usize {
-        (byte_len - Header::LEN) * 4
+    fn dimensions(&self) -> usize {
+        self.dimensions
     }
 }
 
@@ -159,6 +170,7 @@ impl<K: Kernel> QueryDistance<K> {
 
 impl<K: Kernel> QueryVectorDistance for QueryDistance<K> {
     fn distance(&self, vector: &[u8]) -> f64 {
+        assert_eq!(vector.len(), encoded_byte_len(self.query.len()));
         // Read strong/weak value and encode as i8
         let (header, vector) = Header::split_and_decode(vector);
         let strong = quantize_i8(header.strong, self.scale);
@@ -186,21 +198,33 @@ use std::arch::is_aarch64_feature_detected as cpu_feature;
 #[cfg(target_arch = "x86_64")]
 use std::arch::is_x86_feature_detected as cpu_feature;
 
-pub fn new_coder() -> Box<dyn F32VectorCoder> {
+pub fn new_coder(dimensions: usize) -> Box<dyn F32VectorCoder> {
     #[cfg(target_arch = "aarch64")]
     if cpu_feature!("neon") {
-        return Box::new(Coder(aarch64::Neon));
+        return Box::new(Coder {
+            kernel: aarch64::Neon,
+            dimensions,
+        });
     }
     #[cfg(target_arch = "x86_64")]
     if cpu_feature!("avx512f") && cpu_feature!("avx512bw") && cpu_feature!("avx512vl") {
-        return Box::new(Coder(x86_64::Avx512));
+        return Box::new(Coder {
+            kernel: x86_64::Avx512,
+            dimensions,
+        });
     }
-    Box::new(Coder(scalar::Scalar))
+    Box::new(Coder {
+        kernel: scalar::Scalar,
+        dimensions,
+    })
 }
 
 #[cfg(test)]
-pub(crate) fn new_scalar_coder() -> Box<dyn F32VectorCoder> {
-    Box::new(Coder(scalar::Scalar))
+pub(crate) fn new_scalar_coder(dimensions: usize) -> Box<dyn F32VectorCoder> {
+    Box::new(Coder {
+        kernel: scalar::Scalar,
+        dimensions,
+    })
 }
 
 pub fn new_asymmetric_distance(query: &[f32]) -> Box<dyn QueryVectorDistance> {

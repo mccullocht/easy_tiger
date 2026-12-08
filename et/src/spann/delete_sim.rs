@@ -160,7 +160,7 @@ impl Worker {
         let reader = TransactionIndex::new(&self.index, self.connection.begin_transaction(None)?);
 
         // Read and decode this record's rerank vector to use as the query.
-        let rerank_coder = self.index.config().rerank_format.coder();
+        let rerank_coder = self.index.new_rerank_coder();
         let query: Vec<f32> = {
             let mut raw_cursor = reader
                 .transaction()

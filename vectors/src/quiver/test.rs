@@ -33,7 +33,7 @@ fn random_unit_vector(rng: &mut impl Rng, dimensions: usize) -> Vec<f32> {
 /// (see `assert_encode_matches_scalar`) are a separate concern from whether the accelerated and
 /// scalar *distance* kernels agree on a given pair of encoded vectors.
 fn encode_vector(vector: &[f32]) -> Vec<u8> {
-    new_scalar_coder().encode(vector)
+    new_scalar_coder(vector.len()).encode(vector)
 }
 
 /// Assert that the platform-accelerated coder and the scalar reference coder produce equivalent
@@ -49,8 +49,8 @@ fn encode_vector(vector: &[f32]) -> Vec<u8> {
 /// as the Hamming distance between the two packed bodies -- rather than requiring bit-for-bit
 /// agreement; a real bug would produce far more than a handful of flipped bits.
 fn assert_encode_matches_scalar(trial: usize, vector: &[f32]) {
-    let simd = new_coder();
-    let scalar = new_scalar_coder();
+    let simd = new_coder(vector.len());
+    let scalar = new_scalar_coder(vector.len());
 
     let simd_encoded = simd.encode(vector);
     let scalar_encoded = scalar.encode(vector);
@@ -85,11 +85,9 @@ fn assert_encode_matches_scalar(trial: usize, vector: &[f32]) {
     assert_abs_diff_eq!(simd_header.strong, scalar_header.strong, epsilon = 1e-4);
 
     // Byte length and dimension accounting should agree between implementations too.
-    assert_eq!(simd.byte_len(vector.len()), scalar.byte_len(vector.len()));
-    assert_eq!(
-        simd.dimensions(simd_encoded.len()),
-        scalar.dimensions(scalar_encoded.len())
-    );
+    assert_eq!(simd.byte_len(), scalar.byte_len());
+    assert_eq!(simd.dimensions(), scalar.dimensions());
+    assert_eq!(simd.dimensions(), vector.len());
 }
 
 #[test]
@@ -120,20 +118,16 @@ fn encode_matches_scalar_tail_dimensions() {
 #[test]
 fn decode_roundtrip_is_sane() {
     let mut rng = seeded_rng();
-    let coder = new_coder();
     for trial in 0..TRIALS {
         let extra = rng.random_range(0..=128);
         let vector = random_unit_vector(&mut rng, BASE_DIMENSIONS + extra);
+        let coder = new_coder(vector.len());
 
         let encoded = coder.encode(&vector);
-        assert_eq!(encoded.len(), coder.byte_len(vector.len()));
+        assert_eq!(encoded.len(), coder.byte_len());
 
-        // Decode into a buffer sized from the known dimensionality directly: `dimensions()`
-        // only recovers an exact dimension count from `byte_len()` when it's a multiple of 4,
-        // so it isn't used here (a caller of `decode_to` is expected to track dimensionality
-        // itself, same as every other coder in this crate).
-        let mut decoded = vec![0.0f32; vector.len()];
-        coder.decode_to(&encoded, &mut decoded);
+        let decoded = coder.decode(&encoded);
+        assert_eq!(decoded.len(), vector.len());
         assert!(
             decoded.iter().all(|d| d.is_finite()),
             "trial {trial} produced non-finite decoded values: {decoded:?}"
@@ -240,7 +234,7 @@ fn encode_handles_simd_chunk_boundary_tails() {
 #[test]
 fn degenerate_inputs_are_finite() {
     let mut rng = seeded_rng();
-    let coder = new_coder();
+    let coder = new_coder(BASE_DIMENSIONS);
 
     let mut one_hot = vec![0.0f32; BASE_DIMENSIONS];
     one_hot[0] = 1.0;
@@ -281,12 +275,16 @@ fn degenerate_inputs_are_finite() {
 
 #[test]
 fn no_symmetric_distance() {
-    let encoded = new_coder().encode(&vec![0.5f32; BASE_DIMENSIONS]);
+    let encoded = new_coder(BASE_DIMENSIONS).encode(&vec![0.5f32; BASE_DIMENSIONS]);
     for sim in VectorSimilarity::all() {
-        assert!(F32VectorCoding::QuIVer.distance_symmetric(sim).is_none());
         assert!(
             F32VectorCoding::QuIVer
-                .query_distance_symmetric(sim, encoded.as_slice())
+                .distance_symmetric(sim, BASE_DIMENSIONS)
+                .is_none()
+        );
+        assert!(
+            F32VectorCoding::QuIVer
+                .query_distance_symmetric(sim, BASE_DIMENSIONS, encoded.as_slice())
                 .is_none()
         );
     }

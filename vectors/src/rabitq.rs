@@ -154,17 +154,35 @@ impl Header {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct Coder(Kernel);
+#[derive(Debug, Clone)]
+pub struct Coder {
+    kernel: Kernel,
+    dimensions: usize,
+    decode_magnitude: f32,
+}
 
 impl Coder {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(dimensions: usize) -> Self {
+        Self {
+            kernel: Kernel::default(),
+            dimensions,
+            decode_magnitude: if dimensions > 0 {
+                1.0 / (dimensions as f32).sqrt()
+            } else {
+                0.0
+            },
+        }
+    }
+
+    const fn encoded_byte_len(dimensions: usize) -> usize {
+        Header::LEN + dimensions.div_ceil(8)
     }
 }
 
 impl F32VectorCoder for Coder {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
+        assert_eq!(vector.len(), self.dimensions);
+        assert_eq!(out.len(), self.byte_len());
         crate::assert_finite_vector(vector);
         let l2_norm = float32::l2_norm(vector);
         assert!(l2_norm.is_finite(), "vector magnitude is not finite");
@@ -175,25 +193,26 @@ impl F32VectorCoder for Coder {
         // A zero vector has no meaningful direction; a zero scale yields a
         // zero correction term rather than `sum(0 * inf) = NaN`.
         let inv_norm = if l2_norm > 0.0 { l2_norm.recip() } else { 0.0 };
-        header.correction_term = self.0.l1_norm_scaled(vector, inv_norm);
+        header.correction_term = self.kernel.l1_norm_scaled(vector, inv_norm);
 
         let (hbytes, vbytes) = Header::split_mut(out);
-        header.component_sum = self.0.quantize_and_pack(vector, vbytes);
+        header.component_sum = self.kernel.quantize_and_pack(vector, vbytes);
         header.encode(hbytes);
     }
 
-    fn byte_len(&self, dimensions: usize) -> usize {
-        Header::LEN + dimensions.div_ceil(8)
+    fn byte_len(&self) -> usize {
+        Self::encoded_byte_len(self.dimensions)
     }
 
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]) {
+        assert_eq!(encoded.len(), self.byte_len());
+        assert_eq!(out.len(), self.dimensions);
         let (_, vector) = Header::decode(encoded);
-        let magnitude = 1.0 / (out.len() as f32).sqrt();
-        self.0.decode(vector, magnitude, out);
+        self.kernel.decode(vector, self.decode_magnitude, out);
     }
 
-    fn dimensions(&self, byte_len: usize) -> usize {
-        (byte_len - Header::LEN) * 8
+    fn dimensions(&self) -> usize {
+        self.dimensions
     }
 }
 
@@ -204,6 +223,7 @@ impl F32VectorCoder for Coder {
 /// four AND + popcount passes.
 pub(crate) struct Query4 {
     k: Kernel,
+    dimensions: usize,
     query: Vec<u8>,
     lower: f32,
     delta: f32,
@@ -214,7 +234,8 @@ pub(crate) struct Query4 {
 impl Query4 {
     /// Quantize `query`, which callers are expected to have l2 normalized.
     pub(crate) fn new(query: &[f32]) -> Self {
-        let dim_sqrt = (query.len() as f64).sqrt();
+        let dimensions = query.len();
+        let dim_sqrt = (dimensions as f64).sqrt();
         let (lower, upper) = query
             .iter()
             .copied()
@@ -228,7 +249,7 @@ impl Query4 {
             (0.0, 0.0)
         };
         let mut rng = rand_xoshiro::Xoshiro256PlusPlus::from_seed([0xfe; 32]);
-        let mut query4 = vec![0u8; query.len().div_ceil(2)];
+        let mut query4 = vec![0u8; dimensions.div_ceil(2)];
         let mut component_sum = 0u32;
         let mut packer = TurboPacker::<4>::new(&mut query4);
         for &x in query.iter() {
@@ -241,6 +262,7 @@ impl Query4 {
         }
         Self {
             k: Kernel::default(),
+            dimensions,
             query: crate::packing::bitplane_split4(&query4),
             lower,
             delta,
@@ -249,11 +271,17 @@ impl Query4 {
         }
     }
 
+    #[inline]
+    pub(crate) fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
     /// Estimate the inner product of the query and a sign code where each component is `±1/√D`.
     ///
     /// `doc` is packed by [`Kernel::quantize_and_pack`] and `doc_component_sum` is its return value.
     #[inline]
     pub(crate) fn dot(&self, doc_component_sum: u32, doc: &[u8]) -> f64 {
+        assert_eq!(doc.len(), self.dimensions.div_ceil(8));
         let ip_uint = self.k.turbo_4x1_inner_product(&self.query, doc);
         // Each query component is `lower + delta * u` and each doc component `(1 - 2b) / √D`.
         self.dim_sqrt * self.lower as f64
@@ -319,11 +347,19 @@ impl QueryDistance {
 
 impl QueryVectorDistance for QueryDistance {
     fn distance(&self, vector: &[u8]) -> f64 {
+        assert_eq!(
+            vector.len(),
+            Coder::encoded_byte_len(self.query.dimensions())
+        );
         let (header, vector) = Header::decode(vector);
         self.distance_internal(header, vector)
     }
 
     fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+        assert_eq!(
+            vector.len(),
+            Coder::encoded_byte_len(self.query.dimensions())
+        );
         let (header, vector) = Header::decode(vector);
         let l2_error = 2.0 * self.l2_norm as f64 * header.l2_norm as f64 * self.cos_error(header);
         let error = match self.similarity {
@@ -399,16 +435,16 @@ mod test {
     #[test]
     fn encode_decode_roundtrip() {
         let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0x1234abcd);
-        let coder = Coder::new();
+        let coder = Coder::new(DIM);
 
-        assert_eq!(coder.byte_len(DIM), Header::LEN + DIM / 8);
-        assert_eq!(coder.dimensions(coder.byte_len(DIM)), DIM);
+        assert_eq!(coder.byte_len(), Header::LEN + DIM / 8);
+        assert_eq!(coder.dimensions(), DIM);
 
         let magnitude = 1.0 / (DIM as f32).sqrt();
         for _ in 0..64 {
             let v = gauss_vec(&mut rng, DIM);
             let encoded = coder.encode(&v);
-            assert_eq!(encoded.len(), coder.byte_len(DIM));
+            assert_eq!(encoded.len(), coder.byte_len());
 
             let decoded = coder.decode(&encoded);
             assert_eq!(decoded.len(), DIM);
@@ -441,7 +477,7 @@ mod test {
     #[test]
     fn degenerate_inputs() {
         let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0xdec0de);
-        let coder = Coder::new();
+        let coder = Coder::new(DIM);
 
         let mut one_hot = vec![0.0f32; DIM];
         one_hot[0] = 1.0;
@@ -508,7 +544,7 @@ mod test {
 
     fn eval_asymmetric(similarity: VectorSimilarity) {
         let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0xa57a5717);
-        let coder = Coder::new();
+        let coder = Coder::new(DIM);
 
         let mut bias = 0.0f64;
         let mut mae = 0.0f64;
@@ -558,16 +594,16 @@ mod test {
 
     #[test]
     fn no_symmetric_distance() {
-        let encoded = Coder::new().encode(&vec![0.5f32; DIM]);
+        let encoded = Coder::new(DIM).encode(&vec![0.5f32; DIM]);
         for sim in VectorSimilarity::all() {
             assert!(
                 crate::F32VectorCoding::RaBitQ
-                    .distance_symmetric(sim)
+                    .distance_symmetric(sim, DIM)
                     .is_none()
             );
             assert!(
                 crate::F32VectorCoding::RaBitQ
-                    .query_distance_symmetric(sim, encoded.as_slice())
+                    .query_distance_symmetric(sim, DIM, encoded.as_slice())
                     .is_none()
             );
         }

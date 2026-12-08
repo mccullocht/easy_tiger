@@ -372,7 +372,11 @@ impl GraphSearcher {
         let nav_query = reader
             .config()
             .nav_format
-            .query_distance_symmetric(reader.config().similarity, &nav_query_rep)
+            .query_distance_symmetric(
+                reader.config().similarity,
+                reader.config().dimensions.get(),
+                &nav_query_rep,
+            )
             .expect("supports symmetric distance");
 
         let rerank_query = if self.params.num_rerank > 0 {
@@ -385,7 +389,7 @@ impl GraphSearcher {
                 Some(
                     vectors
                         .format()
-                        .query_distance_symmetric(vectors.similarity(), query)
+                        .query_distance_symmetric(vectors.similarity(), vectors.dimensions(), query)
                         .expect("supports symmetric distance"),
                 )
             } else {
@@ -784,11 +788,11 @@ mod test {
             T: IntoIterator<Item = V>,
             V: Into<Vec<f32>>,
         {
-            let coder = F32VectorCoding::TLVQ8.coder();
             let mut rep = iter
                 .into_iter()
                 .map(|x| {
                     let v: Vec<f32> = x.into();
+                    let coder = F32VectorCoding::TLVQ8.coder(v.len());
                     // Euclidean fixture: prepare = subtract the centroid (no normalization).
                     let prepared = vectors::prepare_vector(&v, None, false, centroid.as_deref());
                     let b = coder.encode(&prepared);
@@ -964,6 +968,10 @@ mod test {
                 TestVectorStoreType::Nav => self.0.config.nav_format,
                 TestVectorStoreType::Rerank => self.0.config.rerank_format.unwrap(),
             }
+        }
+
+        fn dimensions(&self) -> usize {
+            self.0.config.dimensions.get()
         }
 
         fn similarity(&self) -> VectorSimilarity {

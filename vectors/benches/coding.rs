@@ -33,8 +33,8 @@ fn benchmark_coding_vector(
     vector: &[f32],
     similarity: Option<VectorSimilarity>,
 ) {
-    let coder = format.coder();
-    let mut out = vec![0u8; coder.byte_len(vector.len())];
+    let coder = format.coder(vector.len());
+    let mut out = vec![0u8; coder.byte_len()];
     let id = if let Some(s) = similarity {
         format!("{format}/coding/{s}")
     } else {
@@ -98,9 +98,9 @@ fn turbo_quant_benchmarks(c: &mut Criterion) {
 fn int8_benchmarks(c: &mut Criterion) {
     // i8 vectors can't be encoded from f32 so this uses the i8 encoder directly.
     let vector = generate_test_vector_i8(DIMENSIONS);
-    let i8_coder = int8::VectorCoder::default();
-    let coder = F32VectorCoding::I8.coder();
-    let mut out = vec![0u8; coder.byte_len(vector.len())];
+    let i8_coder = int8::VectorCoder::new(DIMENSIONS);
+    let coder = F32VectorCoding::I8.coder(DIMENSIONS);
+    let mut out = vec![0u8; coder.byte_len()];
     c.bench_function("i8/coding", |b| {
         b.iter(|| i8_coder.encode_to(&vector, std::hint::black_box(&mut out)))
     });

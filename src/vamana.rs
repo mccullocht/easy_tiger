@@ -211,6 +211,9 @@ pub trait GraphVectorStore {
     /// Return the format that vectors in the store are encoded in.
     fn format(&self) -> F32VectorCoding;
 
+    /// Return the dimensionality of vectors in this store.
+    fn dimensions(&self) -> usize;
+
     /// Return the center vector that stored vectors were made residual against before encoding, if
     /// any. Callers preparing a vector for this store (or a query against it) must apply the same
     /// centering via [`vectors::prepare_vector`].
@@ -219,13 +222,13 @@ pub trait GraphVectorStore {
     /// Create a new distance function that operates over vectors on this table.
     fn new_distance_function(&self) -> Box<dyn VectorDistance> {
         self.format()
-            .distance_symmetric(self.similarity())
+            .distance_symmetric(self.similarity(), self.dimensions())
             .expect("supports symmetric distance")
     }
 
     /// Create a new coder for vectors of this type.
     fn new_coder(&self) -> Box<dyn F32VectorCoder> {
-        self.format().coder()
+        self.format().coder(self.dimensions())
     }
 
     /// Return the contents of the vector at vertex, or `None` if the vertex is unknown.

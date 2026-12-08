@@ -38,11 +38,11 @@ pub fn float32_benchmarks(c: &mut Criterion) {
         bytes: (a.len() * std::mem::size_of::<f32>()) as u64,
     });
     for sim in VectorSimilarity::all() {
-        let coder = F32VectorCoding::F32.coder();
+        let coder = F32VectorCoding::F32.coder(DIMENSIONS);
         let x = coder.encode(&a);
         let y = coder.encode(&b);
         let dist = F32VectorCoding::F32
-            .distance_symmetric(sim)
+            .distance_symmetric(sim, DIMENSIONS)
             .expect("supports symmetric distance");
         group.bench_function(sim.to_string(), |b| {
             b.iter(|| std::hint::black_box(dist.distance(&x, &y)))
@@ -56,7 +56,7 @@ pub fn float32_benchmarks(c: &mut Criterion) {
         bytes: (a.len() * std::mem::size_of::<f32>() * BULK_VECTORS) as u64,
     });
     for sim in VectorSimilarity::all() {
-        let coder = F32VectorCoding::F32.coder();
+        let coder = F32VectorCoding::F32.coder(DIMENSIONS);
         let x = coder.encode(&a);
         let y = coder.encode(&b);
         let mut bulk_docs_storage = vec![];
@@ -67,7 +67,7 @@ pub fn float32_benchmarks(c: &mut Criterion) {
             .collect::<Vec<_>>();
         let mut bulk_out = vec![0.0; BULK_VECTORS];
         let dist = F32VectorCoding::F32
-            .distance_symmetric(sim)
+            .distance_symmetric(sim, DIMENSIONS)
             .expect("supports symmetric distance");
         group.bench_function(sim.to_string(), |b| {
             b.iter(|| {
@@ -90,11 +90,11 @@ pub fn float16_benchmarks(c: &mut Criterion) {
     });
 
     for sim in VectorSimilarity::all() {
-        let coder = F32VectorCoding::F16.coder();
+        let coder = F32VectorCoding::F16.coder(DIMENSIONS);
         let x = coder.encode(&a);
         let y = coder.encode(&b);
         let dist = F32VectorCoding::F16
-            .distance_symmetric(sim)
+            .distance_symmetric(sim, DIMENSIONS)
             .expect("supports symmetric distance");
         group.bench_function(&format!("doc/{sim}"), |b| {
             b.iter(|| std::hint::black_box(dist.distance(&x, &y)))
@@ -114,7 +114,7 @@ pub fn float16_benchmarks(c: &mut Criterion) {
     });
 
     for sim in VectorSimilarity::all() {
-        let coder = F32VectorCoding::F16.coder();
+        let coder = F32VectorCoding::F16.coder(DIMENSIONS);
         let x = coder.encode(&a);
         let y = coder.encode(&b);
         let mut bulk_docs_storage = vec![];
@@ -126,7 +126,7 @@ pub fn float16_benchmarks(c: &mut Criterion) {
         let mut bulk_out = vec![0.0; BULK_VECTORS];
 
         let dist = F32VectorCoding::F16
-            .distance_symmetric(sim)
+            .distance_symmetric(sim, DIMENSIONS)
             .expect("supports symmetric distance");
         group.bench_function(&format!("doc/{sim}"), |b| {
             b.iter(|| {
@@ -165,7 +165,7 @@ pub fn quantized_normalized_benchmarks(c: &mut Criterion) {
     let (a, b) = generate_test_vectors(DIMENSIONS);
 
     for encoding in encodings {
-        let coder = encoding.coder();
+        let coder = encoding.coder(DIMENSIONS);
         let x = coder.encode(&a);
         let y = coder.encode(&b);
 
@@ -174,7 +174,7 @@ pub fn quantized_normalized_benchmarks(c: &mut Criterion) {
             elements: 1,
             bytes: x.len() as u64,
         });
-        let dist = encoding.distance_symmetric(sim);
+        let dist = encoding.distance_symmetric(sim, DIMENSIONS);
         if let Some(dist) = &dist {
             group.bench_function(&format!("doc/{sim}"), |b| {
                 b.iter(|| std::hint::black_box(dist.distance(&x, &y)))
@@ -237,7 +237,7 @@ fn turbo_quant_benchmarks(c: &mut Criterion) {
             let a = prepare_vector(a, Some(&rotator), sim.angular(), None);
             let b = prepare_vector(b, Some(&rotator), sim.angular(), None);
 
-            let coder = encoding.coder();
+            let coder = encoding.coder(DIMENSIONS);
             let y = coder.encode(&b);
             let query_dist = encoding.query_distance_asymmetric(sim, &a);
 
@@ -279,7 +279,7 @@ fn int8_benchmarks(c: &mut Criterion) {
     // query benchmarks use an encoded i8 query. Both similarities are benchmarked since they use
     // the stored norms differently.
     let (a, b) = generate_test_vectors_i8(DIMENSIONS);
-    let coder = int8::VectorCoder::default();
+    let coder = int8::VectorCoder::new(DIMENSIONS);
     let x = coder.encode(&a);
     let y = coder.encode(&b);
 
@@ -290,14 +290,14 @@ fn int8_benchmarks(c: &mut Criterion) {
     });
     for sim in VectorSimilarity::all() {
         let dist = F32VectorCoding::I8
-            .distance_symmetric(sim)
+            .distance_symmetric(sim, DIMENSIONS)
             .expect("supports symmetric distance");
         group.bench_function(format!("doc/{sim}"), |b| {
             b.iter(|| std::hint::black_box(dist.distance(&x, &y)))
         });
 
         let query_dist = F32VectorCoding::I8
-            .query_distance_symmetric(sim, x.as_slice())
+            .query_distance_symmetric(sim, DIMENSIONS, x.as_slice())
             .expect("supports symmetric distance");
         group.bench_function(format!("query/{sim}"), |b| {
             b.iter(|| std::hint::black_box(query_dist.distance(&y)))
@@ -318,7 +318,7 @@ fn int8_benchmarks(c: &mut Criterion) {
     let mut bulk_out = vec![0.0; BULK_VECTORS];
     for sim in VectorSimilarity::all() {
         let dist = F32VectorCoding::I8
-            .distance_symmetric(sim)
+            .distance_symmetric(sim, DIMENSIONS)
             .expect("supports symmetric distance");
         group.bench_function(format!("doc/{sim}"), |b| {
             b.iter(|| {
@@ -330,7 +330,7 @@ fn int8_benchmarks(c: &mut Criterion) {
         });
 
         let query_dist = F32VectorCoding::I8
-            .query_distance_symmetric(sim, x.as_slice())
+            .query_distance_symmetric(sim, DIMENSIONS, x.as_slice())
             .expect("supports symmetric distance");
         group.bench_function(format!("query/{sim}"), |b| {
             b.iter(|| {
@@ -359,7 +359,7 @@ fn rslm_benchmarks(c: &mut Criterion) {
             let a = prepare_vector(a, Some(&rotator), sim.angular(), None);
             let b = prepare_vector(b, Some(&rotator), sim.angular(), None);
 
-            let coder = encoding.coder();
+            let coder = encoding.coder(DIMENSIONS);
             let y = coder.encode(&b);
             let query_dist = encoding.query_distance_asymmetric(sim, &a);
 

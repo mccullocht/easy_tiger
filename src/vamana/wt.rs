@@ -123,6 +123,7 @@ pub struct CursorVectorStore {
     inner: RecordCursorGuard,
     similarity: VectorSimilarity,
     format: F32VectorCoding,
+    dimensions: usize,
     centroid: Option<Arc<[f32]>>,
 }
 
@@ -131,12 +132,14 @@ impl CursorVectorStore {
         inner: RecordCursorGuard,
         similarity: VectorSimilarity,
         format: F32VectorCoding,
+        dimensions: usize,
         centroid: Option<Arc<[f32]>>,
     ) -> Self {
         Self {
             inner,
             similarity,
             format,
+            dimensions,
             centroid,
         }
     }
@@ -149,6 +152,10 @@ impl GraphVectorStore for CursorVectorStore {
 
     fn format(&self) -> F32VectorCoding {
         self.format
+    }
+
+    fn dimensions(&self) -> usize {
+        self.dimensions
     }
 
     fn centroid(&self) -> Option<&[f32]> {
@@ -176,6 +183,7 @@ impl GraphVectorStore for CursorVectorStore {
 pub struct GraphVectorTable {
     table_name: String,
     format: F32VectorCoding,
+    dimensions: usize,
     similarity: VectorSimilarity,
     centroid: Option<Arc<[f32]>>,
 }
@@ -189,17 +197,21 @@ impl GraphVectorTable {
         self.format
     }
 
+    pub fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
     pub fn centroid(&self) -> Option<&[f32]> {
         self.centroid.as_deref()
     }
 
     pub fn new_coder(&self) -> Box<dyn F32VectorCoder> {
-        self.format.coder()
+        self.format.coder(self.dimensions)
     }
 
     pub fn new_distance_function(&self) -> Box<dyn VectorDistance> {
         self.format
-            .distance_symmetric(self.similarity)
+            .distance_symmetric(self.similarity, self.dimensions)
             .expect("supports symmetric distance")
     }
 }
@@ -245,17 +257,20 @@ impl TableGraphVectorIndex {
             return Err(Error::errno(Errno::NOTSUP).into());
         }
         let centroid: Option<Arc<[f32]>> = config.centroid.as_deref().map(Arc::from);
+        let dimensions = config.dimensions.get();
         Ok(Self {
             graph_table_name,
             nav_table: GraphVectorTable {
                 table_name: nav_table_name,
                 format: config.nav_format,
+                dimensions,
                 similarity: config.similarity,
                 centroid: centroid.clone(),
             },
             rerank_table: config.rerank_format.map(|f| GraphVectorTable {
                 table_name: rerank_table_name,
                 format: f,
+                dimensions,
                 similarity: config.similarity,
                 centroid: centroid.clone(),
             }),
@@ -393,6 +408,7 @@ impl GraphVectorIndex for TransactionGraphVectorIndex {
             self.transaction.open_record_cursor(nav.name())?,
             self.index.config.similarity,
             nav.format(),
+            nav.dimensions(),
             nav.centroid().map(Arc::from),
         ))
     }
@@ -404,6 +420,7 @@ impl GraphVectorIndex for TransactionGraphVectorIndex {
                     c,
                     self.index.config().similarity,
                     t.format(),
+                    t.dimensions(),
                     t.centroid().map(Arc::from),
                 )
             })

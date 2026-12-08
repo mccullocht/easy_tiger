@@ -150,6 +150,7 @@ impl Block {
 /// products while changing the distribution of the vector's components to minimize quantization
 /// error.
 pub struct Rotator {
+    dims: usize,
     kernel: Kernel,
     /// Vector dimensions are shuffled in the event that there are multiple blocks.
     shuffle: Option<Shuffle>,
@@ -188,16 +189,25 @@ impl Rotator {
         }
 
         Self {
+            dims,
             kernel,
             shuffle,
             blocks,
         }
     }
 
+    /// Return the dimensionality handled by this rotator.
+    pub fn dimensions(&self) -> usize {
+        self.dims
+    }
+
     /// Rotate `v` in place for quantization.
     ///
     /// This applies sign flips, then permutation, then block diagonal Hadamard transforms.
+    ///
+    /// *Panics* if `v.len() != self.dimensions()`.
     pub fn rotate(&self, v: &mut [f32]) {
+        assert_eq!(v.len(), self.dims);
         if let Some(p) = self.shuffle.as_ref() {
             p.apply(v);
         }

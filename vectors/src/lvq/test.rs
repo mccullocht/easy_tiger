@@ -114,7 +114,7 @@ macro_rules! tlvq_coder_test {
     ($name:ident, $coder:ty, $primary_header:expr, $decoded:expr) => {
         #[test]
         fn $name() {
-            let coder = <$coder>::new();
+            let coder = <$coder>::new(TEST_VECTOR.len());
             let encoded = coder.encode(&TEST_VECTOR);
             assert_abs_diff_eq!(
                 PrimaryVectorHeader::deserialize(&encoded).unwrap().0,
@@ -312,7 +312,8 @@ fn check_lvq_centered_distance(
     let a = crate::prepare_vector(&a, None, false, Some(center));
     let b = crate::prepare_vector(&b, None, false, Some(center));
 
-    let coder = format.coder();
+    let dim = a.len();
+    let coder = format.coder(dim);
     let enc_a = coder.encode(&a);
     let enc_b = coder.encode(&b);
 
@@ -330,14 +331,14 @@ fn check_lvq_centered_distance(
 
     // doc-doc symmetric distance
     let sym = format
-        .distance_symmetric(sim)
+        .distance_symmetric(sim, dim)
         .expect("supports symmetric distance")
         .distance(&enc_a, &enc_b);
     assert_abs_diff_eq!(f32_dist, sym, epsilon = abs_epsilon);
 
     // encoded-query vs doc distance
     let qd = format
-        .query_distance_symmetric(sim, enc_a.as_slice())
+        .query_distance_symmetric(sim, dim, enc_a.as_slice())
         .expect("supports symmetric distance")
         .distance(&enc_b);
     assert_abs_diff_eq!(f32_dist, qd, epsilon = abs_epsilon);
@@ -382,7 +383,7 @@ fn null_vector_decode() {
         F32VectorCoding::TLVQ4,
         F32VectorCoding::TLVQ8,
     ] {
-        let coder = coding.coder();
+        let coder = coding.coder(vector.len());
         let encoded = coder.encode(&vector);
         let decoded = coder.decode(&encoded);
         assert_abs_diff_eq!(decoded.as_slice(), vector.as_ref());
@@ -398,7 +399,7 @@ fn fill_vector_decode() {
         F32VectorCoding::TLVQ4,
         F32VectorCoding::TLVQ8,
     ] {
-        let coder = coding.coder();
+        let coder = coding.coder(vector.len());
         let encoded = coder.encode(&vector);
         let decoded = coder.decode(&encoded);
         assert_abs_diff_eq!(decoded.as_slice(), vector.as_ref());
@@ -406,7 +407,7 @@ fn fill_vector_decode() {
         // Distances between degenerate vectors must stay finite, not just decode.
         for sim in [VectorSimilarity::Dot, VectorSimilarity::Euclidean] {
             let sd = coding
-                .distance_symmetric(sim)
+                .distance_symmetric(sim, vector.len())
                 .expect("supports symmetric distance")
                 .distance(&encoded, &encoded);
             assert!(
@@ -430,10 +431,10 @@ fn fill_vector_decode() {
 #[test]
 fn degenerate_simd_parity() {
     fn check<const B: usize>(coding: F32VectorCoding) {
-        let scalar = TurboPrimaryCoder::<B>::with_kernel(Kernel::Scalar);
         for k in Kernel::accelerated() {
-            let accel = TurboPrimaryCoder::<B>::with_kernel(k);
             for dim in [8usize, 32, 65, 128, 129, 256] {
+                let scalar = TurboPrimaryCoder::<B>::with_kernel(Kernel::Scalar, dim);
+                let accel = TurboPrimaryCoder::<B>::with_kernel(k, dim);
                 let mut one_hot = vec![0.0f32; dim];
                 one_hot[0] = 1.0;
                 let inputs = [
@@ -455,7 +456,7 @@ fn degenerate_simd_parity() {
 
                     for sim in [VectorSimilarity::Dot, VectorSimilarity::Euclidean] {
                         let d = coding
-                            .distance_symmetric(sim)
+                            .distance_symmetric(sim, dim)
                             .expect("supports symmetric distance")
                             .distance(&se, &ae);
                         assert!(
@@ -483,9 +484,9 @@ macro_rules! lvq_coding_simd_test {
             let seed = SysRng::default().try_next_u64().unwrap();
             println!("SEED {seed:#016x}");
             let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
-            let scoder = <$coder>::with_kernel(Kernel::Scalar);
+            let scoder = <$coder>::with_kernel(Kernel::Scalar, 128);
             for k in Kernel::accelerated() {
-                let ocoder = <$coder>::with_kernel(k);
+                let ocoder = <$coder>::with_kernel(k, 128);
                 // TODO: use randomly sized vectors like we do for distance tests.
                 const TRIALS: usize = 1024;
                 let mut total_smse = 0.0f64;
@@ -638,8 +639,8 @@ fn tlvq8_encode_roundtrip() {
         .copied()
         .filter(|k| k.is_available())
     {
-        let coder = TurboPrimaryCoder::<8>::with_kernel(k);
         let check = |vector: &[f32], ctx: String| {
+            let coder = TurboPrimaryCoder::<8>::with_kernel(k, vector.len());
             let encoded = coder.encode(vector);
             let decoded = coder.decode(&encoded);
             let reencoded = coder.encode(&decoded);
@@ -710,10 +711,10 @@ fn encode_i8_as_tlvq8_euclidean_lossless() {
     let seed = SysRng.try_next_u64().unwrap();
     println!("SEED {seed:#016x}");
     let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
-    let coder = F32VectorCoding::TLVQ8.coder();
 
     for i in 0..256 {
         let dim = rng.random_range(1..=512);
+        let coder = F32VectorCoding::TLVQ8.coder(dim);
         // Mix full-range and narrow-range i8 vectors to confirm zero loss even when max - min < 255.
         let v: Vec<i8> = if i % 2 == 0 {
             (0..dim).map(|_| rng.random::<i8>()).collect()
@@ -739,10 +740,10 @@ fn encode_i8_as_tlvq8_dot_residual_terms_match_explicit() {
     let seed = SysRng.try_next_u64().unwrap();
     println!("SEED {seed:#016x}");
     let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
-    let coder = F32VectorCoding::TLVQ8.coder();
 
     for i in 0..256 {
         let dim = rng.random_range(1..=512);
+        let coder = F32VectorCoding::TLVQ8.coder(dim);
         let v: Vec<i8> = (0..dim).map(|_| rng.random::<i8>()).collect();
         if v.iter().all(|&x| x == 0) {
             continue;
@@ -795,15 +796,13 @@ fn encode_i8_as_tlvq8_distances_and_qvd() {
     println!("SEED {seed:#016x}");
     let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
 
-    let i8_coder = crate::int8::VectorCoder::default();
-    let tlvq8_coder = F32VectorCoding::TLVQ8.coder();
-
     for sim in VectorSimilarity::all() {
-        let i8_dist = F32VectorCoding::I8.distance_symmetric(sim).unwrap();
-        let tlvq8_dist = F32VectorCoding::TLVQ8.distance_symmetric(sim).unwrap();
-
         for i in 0..256 {
             let dim = rng.random_range(16..=512);
+            let i8_coder = crate::int8::VectorCoder::new(dim);
+            let tlvq8_coder = F32VectorCoding::TLVQ8.coder(dim);
+            let i8_dist = F32VectorCoding::I8.distance_symmetric(sim, dim).unwrap();
+            let tlvq8_dist = F32VectorCoding::TLVQ8.distance_symmetric(sim, dim).unwrap();
             let a: Vec<i8> = (0..dim).map(|_| rng.random::<i8>()).collect();
             let b: Vec<i8> = (0..dim).map(|_| rng.random::<i8>()).collect();
 
@@ -816,7 +815,7 @@ fn encode_i8_as_tlvq8_distances_and_qvd() {
 
             let sym_d = tlvq8_dist.distance(&enc_a, &enc_b);
             let qsym_d = F32VectorCoding::TLVQ8
-                .query_distance_symmetric(sim, enc_a.as_slice())
+                .query_distance_symmetric(sim, dim, enc_a.as_slice())
                 .unwrap()
                 .distance(&enc_b);
             let i8_qvd = crate::tlvq8_query_distance_from_i8(sim, &a);
@@ -855,17 +854,17 @@ fn encode_i8_as_tlvq8_distances_and_qvd() {
 
 #[test]
 fn encode_i8_as_tlvq8_degenerates() {
-    let coder = F32VectorCoding::TLVQ8.coder();
-
     // Empty vector.
+    let empty_coder = F32VectorCoding::TLVQ8.coder(0);
     for sim in VectorSimilarity::all() {
         let enc = crate::encode_i8_as_tlvq8(&[], sim);
-        assert_eq!(coder.decode(&enc), Vec::<f32>::new());
+        assert_eq!(empty_coder.decode(&enc), Vec::<f32>::new());
         let qvd = crate::tlvq8_query_distance_from_i8(sim, &[]);
         assert!(qvd.distance(&enc).is_finite());
     }
 
     for dim in [1usize, 16, 65, 256] {
+        let coder = F32VectorCoding::TLVQ8.coder(dim);
         let mut one_hot_1 = vec![0i8; dim];
         one_hot_1[0] = 1;
         let mut one_hot_max = vec![0i8; dim];
@@ -890,7 +889,7 @@ fn encode_i8_as_tlvq8_degenerates() {
         ];
 
         for sim in VectorSimilarity::all() {
-            let sym = F32VectorCoding::TLVQ8.distance_symmetric(sim).unwrap();
+            let sym = F32VectorCoding::TLVQ8.distance_symmetric(sim, dim).unwrap();
             let encoded: Vec<_> = cases
                 .iter()
                 .map(|(name, v)| {

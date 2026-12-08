@@ -90,6 +90,7 @@ pub fn prepare_vector_in_place(
     }
 
     if let Some(center) = center {
+        assert_eq!(vector.len(), center.len());
         for (d, c) in vector.iter_mut().zip(center.iter()) {
             *d -= *c;
         }
@@ -162,7 +163,7 @@ pub fn prepare_vector_from_i8(
     center: Option<&[f32]>,
 ) -> Vec<f32> {
     let mut out = vec![0.0f32; vector.as_ref().len()];
-    int8::VectorCoder::default().convert_slice_to_f32(vector.as_ref(), &mut out);
+    int8::VectorCoder::new(vector.as_ref().len()).convert_slice_to_f32(vector.as_ref(), &mut out);
     prepare_vector_in_place(&mut out, rotator, l2_normalize, center);
     out
 }
@@ -340,41 +341,51 @@ pub enum F32VectorCoding {
 }
 
 impl F32VectorCoding {
-    /// Create a new coder for this format.
+    /// Create a new coder for this format with fixed `dimensions`.
     ///
     /// Encoding is similarity-agnostic and does not center: callers are responsible for any
     /// normalization and centering, typically via [`prepare_vector`]. Centering (computing the
     /// residual of each vector against a shared center, e.g. the dataset mean) reduces the dynamic
     /// range of the vectors and can reduce quantization loss substantially, particularly for lower
     /// bit rate formats.
-    pub fn coder(&self) -> Box<dyn F32VectorCoder> {
+    ///
+    /// *Panics* if `dimensions` is not supported by this coding (e.g. alignment requirements for
+    /// RSLM codings).
+    pub fn coder(&self, dimensions: usize) -> Box<dyn F32VectorCoder> {
         match self {
-            Self::F32 => Box::new(float32::VectorCoder::new()),
-            Self::F16 => Box::new(float16::VectorCoder::new()),
-            Self::TLVQ1 => Box::new(lvq::TurboPrimaryCoder::<1>::new()),
-            Self::TLVQ2 => Box::new(lvq::TurboPrimaryCoder::<2>::new()),
-            Self::TLVQ4 => Box::new(lvq::TurboPrimaryCoder::<4>::new()),
-            Self::TLVQ8 => Box::new(lvq::TurboPrimaryCoder::<8>::new()),
-            Self::RaBitQ => Box::new(rabitq::Coder::new()),
-            Self::QuIVer => quiver::new_coder(),
-            Self::TurboQuantM1 => Box::new(turbo_quant::MSE1Coder::new(&codebooks::CODEBOOK1)),
-            Self::TurboQuantM2 => {
-                Box::new(turbo_quant::MSECoder::<2, _>::new(&codebooks::CODEBOOK2))
-            }
-            Self::TurboQuantM4 => {
-                Box::new(turbo_quant::MSECoder::<4, _>::new(&codebooks::CODEBOOK4))
-            }
-            Self::TurboQuantM8 => {
-                Box::new(turbo_quant::MSECoder::<8, _>::new(&codebooks::CODEBOOK8))
-            }
-            Self::I8 => Box::new(int8::VectorCoder::default()),
-            Self::RSLM1A => Box::new(rslm::Coder1),
-            Self::RSLM2A => Box::new(rslm::Coder2),
-            Self::RSLM4A => Box::new(rslm::Coder4),
+            Self::F32 => Box::new(float32::VectorCoder::new(dimensions)),
+            Self::F16 => Box::new(float16::VectorCoder::new(dimensions)),
+            Self::TLVQ1 => Box::new(lvq::TurboPrimaryCoder::<1>::new(dimensions)),
+            Self::TLVQ2 => Box::new(lvq::TurboPrimaryCoder::<2>::new(dimensions)),
+            Self::TLVQ4 => Box::new(lvq::TurboPrimaryCoder::<4>::new(dimensions)),
+            Self::TLVQ8 => Box::new(lvq::TurboPrimaryCoder::<8>::new(dimensions)),
+            Self::RaBitQ => Box::new(rabitq::Coder::new(dimensions)),
+            Self::QuIVer => quiver::new_coder(dimensions),
+            Self::TurboQuantM1 => Box::new(turbo_quant::MSE1Coder::new(
+                dimensions,
+                &codebooks::CODEBOOK1,
+            )),
+            Self::TurboQuantM2 => Box::new(turbo_quant::MSECoder::<2, _>::new(
+                dimensions,
+                &codebooks::CODEBOOK2,
+            )),
+            Self::TurboQuantM4 => Box::new(turbo_quant::MSECoder::<4, _>::new(
+                dimensions,
+                &codebooks::CODEBOOK4,
+            )),
+            Self::TurboQuantM8 => Box::new(turbo_quant::MSECoder::<8, _>::new(
+                dimensions,
+                &codebooks::CODEBOOK8,
+            )),
+            Self::I8 => Box::new(int8::VectorCoder::new(dimensions)),
+            Self::RSLM1A => Box::new(rslm::Coder1::new(dimensions)),
+            Self::RSLM2A => Box::new(rslm::Coder2::new(dimensions)),
+            Self::RSLM4A => Box::new(rslm::Coder4::new(dimensions)),
         }
     }
 
-    /// Returns a [`VectorDistance`] between vectors encoded using this scheme.
+    /// Returns a [`VectorDistance`] between vectors of length `dimensions` encoded using this
+    /// scheme.
     ///
     /// If the encoded vectors were centered before encoding, distance is unaffected: centering is a
     /// shared translation that cancels in every metric that reduces to a difference of vectors.
@@ -383,19 +394,40 @@ impl F32VectorCoding {
     pub fn distance_symmetric(
         &self,
         similarity: VectorSimilarity,
+        dimensions: usize,
     ) -> Option<Box<dyn VectorDistance>> {
         use VectorSimilarity::{Dot, Euclidean};
 
         let dist: Box<dyn VectorDistance> = match (self, similarity) {
-            (Self::F32, Dot) => Box::new(float32::DotProductDistance::default()),
-            (Self::F32, Euclidean) => Box::new(float32::EuclideanDistance::default()),
-            (Self::F16, Dot) => Box::new(float16::DotProductDistance::default()),
-            (Self::F16, Euclidean) => Box::new(float16::EuclideanDistance::default()),
-            (Self::TLVQ1, _) => Box::new(lvq::TurboPrimaryDistance::<1>::new(similarity)),
-            (Self::TLVQ2, _) => Box::new(lvq::TurboPrimaryDistance::<2>::new(similarity)),
-            (Self::TLVQ4, _) => Box::new(lvq::TurboPrimaryDistance::<4>::new(similarity)),
-            (Self::TLVQ8, _) => Box::new(lvq::TurboPrimaryDistance::<8>::new(similarity)),
-            (Self::I8, _) => Box::new(int8::Distance::new(similarity)),
+            (Self::F32, Dot) => Box::new(SizedVectorDistance::new(
+                float32::DotProductDistance::default(),
+                dimensions * std::mem::size_of::<f32>(),
+            )),
+            (Self::F32, Euclidean) => Box::new(SizedVectorDistance::new(
+                float32::EuclideanDistance::default(),
+                dimensions * std::mem::size_of::<f32>(),
+            )),
+            (Self::F16, Dot) => Box::new(SizedVectorDistance::new(
+                float16::DotProductDistance::default(),
+                dimensions * std::mem::size_of::<f16>(),
+            )),
+            (Self::F16, Euclidean) => Box::new(SizedVectorDistance::new(
+                float16::EuclideanDistance::default(),
+                dimensions * std::mem::size_of::<f16>(),
+            )),
+            (Self::TLVQ1, _) => {
+                Box::new(lvq::TurboPrimaryDistance::<1>::new(similarity, dimensions))
+            }
+            (Self::TLVQ2, _) => {
+                Box::new(lvq::TurboPrimaryDistance::<2>::new(similarity, dimensions))
+            }
+            (Self::TLVQ4, _) => {
+                Box::new(lvq::TurboPrimaryDistance::<4>::new(similarity, dimensions))
+            }
+            (Self::TLVQ8, _) => {
+                Box::new(lvq::TurboPrimaryDistance::<8>::new(similarity, dimensions))
+            }
+            (Self::I8, _) => Box::new(int8::Distance::new(similarity, dimensions)),
             (Self::RaBitQ, _)
             | (Self::QuIVer, _)
             | (Self::TurboQuantM1, _)
@@ -477,50 +509,84 @@ impl F32VectorCoding {
         }
     }
 
-    /// Create a new [`QueryVectorDistance`] that computes distance between a fixed query encoded
-    /// in this format and other vectors that are also in this format.
-    ///
-    /// If `center` is present then it will be accounted for in the distance calculation assuming
-    /// all input vectors _also_ use the same center value.
+    /// Create a new [`QueryVectorDistance`] that computes distance between a fixed query of length
+    /// `dimensions` encoded in this format and other vectors that are also in this format.
     ///
     /// Returns `None` if this coding does not support symmetric distance.
+    ///
+    /// *Panics* if `query` does not have the expected encoded byte length for `dimensions`.
     pub fn query_distance_symmetric<'a>(
         &self,
         similarity: VectorSimilarity,
+        dimensions: usize,
         query: impl Into<Cow<'a, [u8]>>,
     ) -> Option<Box<dyn QueryVectorDistance + 'a>> {
         use VectorSimilarity::{Dot, Euclidean};
         macro_rules! quantized_qvd {
-            ($dist_fn:expr, $query:ident) => {
-                Box::new(QuantizedQueryVectorDistance::new($dist_fn, $query))
-            };
+            ($dist_fn:expr, $byte_len:expr, $query:ident) => {{
+                let query = $query.into();
+                assert_eq!(query.len(), $byte_len);
+                Box::new(QuantizedQueryVectorDistance::new($dist_fn, query))
+            }};
         }
         let dist: Box<dyn QueryVectorDistance + 'a> = match (similarity, *self) {
             (Dot, F32VectorCoding::F32) => {
-                quantized_qvd!(float32::DotProductDistance::default(), query)
+                let byte_len = dimensions * std::mem::size_of::<f32>();
+                quantized_qvd!(
+                    SizedVectorDistance::new(float32::DotProductDistance::default(), byte_len),
+                    byte_len,
+                    query
+                )
             }
             (Euclidean, F32VectorCoding::F32) => {
-                quantized_qvd!(float32::EuclideanDistance::default(), query)
+                let byte_len = dimensions * std::mem::size_of::<f32>();
+                quantized_qvd!(
+                    SizedVectorDistance::new(float32::EuclideanDistance::default(), byte_len),
+                    byte_len,
+                    query
+                )
             }
             (Dot, F32VectorCoding::F16) => {
-                quantized_qvd!(float16::DotProductDistance::default(), query)
+                let byte_len = dimensions * std::mem::size_of::<f16>();
+                quantized_qvd!(
+                    SizedVectorDistance::new(float16::DotProductDistance::default(), byte_len),
+                    byte_len,
+                    query
+                )
             }
             (Euclidean, F32VectorCoding::F16) => {
-                quantized_qvd!(float16::EuclideanDistance::default(), query)
+                let byte_len = dimensions * std::mem::size_of::<f16>();
+                quantized_qvd!(
+                    SizedVectorDistance::new(float16::EuclideanDistance::default(), byte_len),
+                    byte_len,
+                    query
+                )
             }
-            (_, F32VectorCoding::TLVQ1) => {
-                quantized_qvd!(lvq::TurboPrimaryDistance::<1>::new(similarity), query)
-            }
-            (_, F32VectorCoding::TLVQ2) => {
-                quantized_qvd!(lvq::TurboPrimaryDistance::<2>::new(similarity), query)
-            }
-            (_, F32VectorCoding::TLVQ4) => {
-                quantized_qvd!(lvq::TurboPrimaryDistance::<4>::new(similarity), query)
-            }
-            (_, F32VectorCoding::TLVQ8) => {
-                quantized_qvd!(lvq::TurboPrimaryDistance::<8>::new(similarity), query)
-            }
-            (_, Self::I8) => Box::new(int8::QueryDistance::new(similarity, query.into())),
+            (_, F32VectorCoding::TLVQ1) => quantized_qvd!(
+                lvq::TurboPrimaryDistance::<1>::new(similarity, dimensions),
+                lvq::TurboPrimaryCoder::<1>::encoded_byte_len(dimensions),
+                query
+            ),
+            (_, F32VectorCoding::TLVQ2) => quantized_qvd!(
+                lvq::TurboPrimaryDistance::<2>::new(similarity, dimensions),
+                lvq::TurboPrimaryCoder::<2>::encoded_byte_len(dimensions),
+                query
+            ),
+            (_, F32VectorCoding::TLVQ4) => quantized_qvd!(
+                lvq::TurboPrimaryDistance::<4>::new(similarity, dimensions),
+                lvq::TurboPrimaryCoder::<4>::encoded_byte_len(dimensions),
+                query
+            ),
+            (_, F32VectorCoding::TLVQ8) => quantized_qvd!(
+                lvq::TurboPrimaryDistance::<8>::new(similarity, dimensions),
+                lvq::TurboPrimaryCoder::<8>::encoded_byte_len(dimensions),
+                query
+            ),
+            (_, Self::I8) => Box::new(int8::QueryDistance::new(
+                similarity,
+                dimensions,
+                query.into(),
+            )),
             (_, Self::RaBitQ)
             | (_, Self::QuIVer)
             | (_, Self::TurboQuantM1)
@@ -585,44 +651,44 @@ impl std::fmt::Display for F32VectorCoding {
     }
 }
 
-/// Encode an f32 vector into byte stream, possibly quantizing the vector in the process.
+/// Encode an f32 vector of fixed dimensionality into a byte stream, possibly quantizing the
+/// vector in the process.
 pub trait F32VectorCoder: Send + Sync {
     /// Encode the input vector and return the encoded byte buffer.
     ///
-    /// *Panics* if `vector` contains a `NaN` or infinite component, or if its magnitude cannot be
-    /// represented.
+    /// *Panics* if `vector.len() != self.dimensions()`, if `vector` contains a `NaN` or infinite
+    /// component, or if its magnitude cannot be represented.
     fn encode(&self, vector: &[f32]) -> Vec<u8> {
-        let mut out = vec![0; self.byte_len(vector.len())];
+        let mut out = vec![0; self.byte_len()];
         self.encode_to(vector, &mut out);
         out
     }
 
     /// Encode `vector` and write to `out`.
     ///
-    /// *Panics* if `out.len() < self.byte_len(vector.len())`. Also panics for a
-    /// non-finite input; see [`Self::encode`].
+    /// *Panics* if `vector.len() != self.dimensions()` or `out.len() != self.byte_len()`. Also
+    /// panics for a non-finite input; see [`Self::encode`].
     fn encode_to(&self, vector: &[f32], out: &mut [u8]);
 
-    /// Return the number of bytes required to encode a vector of length `dimensions`.
-    fn byte_len(&self, dimensions: usize) -> usize;
+    /// Return the number of bytes required to encode a vector.
+    fn byte_len(&self) -> usize;
 
     /// Decode `encoded` to a float vector.
+    ///
+    /// *Panics* if `encoded.len() != self.byte_len()`.
     fn decode(&self, encoded: &[u8]) -> Vec<f32> {
-        let mut out = vec![0.0; self.dimensions(encoded.len())];
+        let mut out = vec![0.0; self.dimensions()];
         self.decode_to(encoded, &mut out);
         out
     }
 
     /// Decode `encoded` to `out`.
     ///
-    /// *Panics* if `out.len() < self.dimensions(encoded.len())`.
+    /// *Panics* if `encoded.len() != self.byte_len()` or `out.len() != self.dimensions()`.
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]);
 
-    /// Return the number of dimensions that a vector of `byte_len` bytes will decode to.
-    ///
-    /// Some codecs may generate more dimensions than were originally specified due to sub-byte
-    /// packing of dimensions.
-    fn dimensions(&self, byte_len: usize) -> usize;
+    /// Return the dimensionality of vectors handled by this coder.
+    fn dimensions(&self) -> usize;
 }
 
 /// Distance function for coded vectors.
@@ -633,16 +699,17 @@ pub trait VectorDistance: Send + Sync {
     /// Score the `query` vector against the `doc` vector. Returns a score
     /// where larger values are better matches.
     ///
-    /// This function is not required to be commutative and may panic if
-    /// one of the inputs is misshapen.
+    /// This function is not required to be commutative and panics if
+    /// one of the inputs is the wrong length.
     fn distance(&self, query: &[u8], doc: &[u8]) -> f64;
 
     /// Compute the distance between the `query` vector and each of the `docs` vectors, writing
     /// the results to `out`.
     ///
-    /// This function is not required to be commutative and may panic if one of the inputs is
-    /// misshapen. It may also panic if `docs` and `out` are not the same length.
+    /// This function is not required to be commutative and panics if one of the inputs is the
+    /// wrong length or if `docs` and `out` are not the same length.
     fn bulk_distance(&self, query: &[u8], docs: &[&[u8]], out: &mut [f64]) {
+        assert_eq!(docs.len(), out.len());
         for (doc, out) in docs.iter().zip(out.iter_mut()) {
             *out = self.distance(query, doc);
         }
@@ -689,9 +756,10 @@ pub trait QueryVectorDistance: Send + Sync {
     /// Compute the distance between the bound query vector and `vectors`, writing the results to
     /// `out`.
     ///
-    /// May panic if `vectors` and `out` are not the same length or if any of the vectors have an
-    /// unexpected shape.
+    /// Panics if `vectors` and `out` are not the same length or if any of the vectors have the
+    /// wrong length.
     fn bulk_distance(&self, vectors: &[&[u8]], out: &mut [f64]) {
+        assert_eq!(vectors.len(), out.len());
         for (vector, out) in vectors.iter().zip(out.iter_mut()) {
             *out = self.distance(vector);
         }
@@ -706,6 +774,36 @@ pub trait QueryVectorDistance: Send + Sync {
             distance: self.distance(vector),
             error: 0.0,
         }
+    }
+}
+
+/// Wraps a stateless [`VectorDistance`] to enforce a fixed encoded byte length on all inputs.
+#[derive(Debug, Copy, Clone)]
+struct SizedVectorDistance<D> {
+    inner: D,
+    byte_len: usize,
+}
+
+impl<D: VectorDistance> SizedVectorDistance<D> {
+    fn new(inner: D, byte_len: usize) -> Self {
+        Self { inner, byte_len }
+    }
+}
+
+impl<D: VectorDistance> VectorDistance for SizedVectorDistance<D> {
+    fn distance(&self, query: &[u8], doc: &[u8]) -> f64 {
+        assert_eq!(query.len(), self.byte_len);
+        assert_eq!(doc.len(), self.byte_len);
+        self.inner.distance(query, doc)
+    }
+
+    fn bulk_distance(&self, query: &[u8], docs: &[&[u8]], out: &mut [f64]) {
+        assert_eq!(query.len(), self.byte_len);
+        assert_eq!(docs.len(), out.len());
+        for &doc in docs {
+            assert_eq!(doc.len(), self.byte_len);
+        }
+        self.inner.bulk_distance(query, docs, out);
     }
 }
 
@@ -727,6 +825,11 @@ impl<'a, D: VectorDistance> QuantizedQueryVectorDistance<'a, D> {
 impl<'a, D: VectorDistance> QueryVectorDistance for QuantizedQueryVectorDistance<'a, D> {
     fn distance(&self, vector: &[u8]) -> f64 {
         self.distance_fn.distance(self.query.as_ref(), vector)
+    }
+
+    fn bulk_distance(&self, vectors: &[&[u8]], out: &mut [f64]) {
+        self.distance_fn
+            .bulk_distance(self.query.as_ref(), vectors, out);
     }
 }
 
@@ -752,7 +855,7 @@ mod test {
             } else {
                 vec.into()
             };
-            let f32_coder = F32VectorCoding::F32.coder();
+            let f32_coder = F32VectorCoding::F32.coder(vec.len());
             let rvec = f32_coder
                 .encode(&vec)
                 .chunks(4)
@@ -785,7 +888,8 @@ mod test {
         b: &[f32],
         threshold: f64,
     ) {
-        let coder = format.coder();
+        let dim = a.len();
+        let coder = format.coder(dim);
         let a = TestVector::new(a, similarity, coder.as_ref());
         let b = TestVector::new(b, similarity, coder.as_ref());
 
@@ -796,7 +900,7 @@ mod test {
         assert_float_near!(rf32_dist, ru8_dist, 0.0001, index);
 
         let dist_fn = format
-            .distance_symmetric(similarity)
+            .distance_symmetric(similarity, dim)
             .expect("supports symmetric distance");
         let qdist = dist_fn.distance(&a.qvec, &b.qvec);
         assert_float_near!(rf32_dist, qdist, threshold, index);
@@ -810,7 +914,7 @@ mod test {
         b: &[f32],
         threshold: f64,
     ) {
-        let coder = format.coder();
+        let coder = format.coder(a.len());
         let a = TestVector::new(a, similarity, coder.as_ref());
         let b = TestVector::new(b, similarity, coder.as_ref());
 
@@ -835,9 +939,7 @@ mod test {
                 println!("SEED {seed:#016x}");
                 let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
                 for i in 0..1024 {
-                    // Keep dimensions a multiple of 8 so sub-byte packed formats (1/2/4-bit) have
-                    // no trailing zero-code padding bits.
-                    let dim = rng.random_range(16..=32) * 8;
+                    let dim = rng.random_range(128..=256);
                     let a = (0..dim)
                         .map(|_| rng.random_range(-1.0f32..=1.0))
                         .collect::<Vec<_>>();
@@ -934,12 +1036,13 @@ mod degenerate_test {
         b: &[f32],
         check_range: bool,
     ) {
-        let coder = coding.coder();
+        let dim = a.len();
+        let coder = coding.coder(dim);
         let angular = sim.angular() && check_range;
         let ea = coder.encode(a);
         let eb = coder.encode(b);
 
-        if let Some(sym) = coding.distance_symmetric(sim) {
+        if let Some(sym) = coding.distance_symmetric(sim, dim) {
             check_finite(
                 &format!("{label} sym(a,b)"),
                 sym.distance(&ea, &eb),
@@ -962,7 +1065,7 @@ mod degenerate_test {
             est.error
         );
 
-        if let Some(qsym) = coding.query_distance_symmetric(sim, ea.clone()) {
+        if let Some(qsym) = coding.query_distance_symmetric(sim, dim, ea.clone()) {
             check_finite(&format!("{label} qsym(a->b)"), qsym.distance(&eb), angular);
         }
     }
@@ -1065,7 +1168,9 @@ mod nonfinite_input_test {
             F32VectorCoding::RSLM2A,
             F32VectorCoding::RSLM4A,
         ] {
-            assert_panics(&format!("{coding} encode"), || coding.coder().encode(&bad));
+            assert_panics(&format!("{coding} encode"), || {
+                coding.coder(bad.len()).encode(&bad)
+            });
             assert_panics(&format!("{coding} query_distance_asymmetric"), || {
                 coding.query_distance_asymmetric(VectorSimilarity::Dot, bad.to_vec())
             });
@@ -1086,16 +1191,17 @@ mod nonfinite_input_test {
             F32VectorCoding::TLVQ4,
             F32VectorCoding::TLVQ8,
         ] {
-            assert_panics(&format!("{coding} encode"), || coding.coder().encode(&big));
+            assert_panics(&format!("{coding} encode"), || {
+                coding.coder(big.len()).encode(&big)
+            });
         }
 
         // The largest finite f16 must still encode.
         let mut edge = vec![0.5f32; 128];
         edge[0] = f16::MAX.to_f32();
         edge[1] = -f16::MAX.to_f32();
-        let decoded = F32VectorCoding::F16
-            .coder()
-            .decode(&F32VectorCoding::F16.coder().encode(&edge));
+        let f16_coder = F32VectorCoding::F16.coder(edge.len());
+        let decoded = f16_coder.decode(&f16_coder.encode(&edge));
         assert_eq!(decoded, edge);
     }
 
@@ -1214,5 +1320,274 @@ mod prepare_test {
         let v = vec![3.0f32, 4.0, 0.0, 0.0];
         let prepared = prepare_vector(&v, None, true, None);
         assert_abs_diff_eq!(l2_norm(&prepared), 1.0, epsilon = 1e-6);
+    }
+}
+
+/// Every coder and distance function must panic when given inputs or outputs whose lengths do not
+/// match the fixed dimensionality.
+#[cfg(test)]
+mod length_validation_test {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use crate::{F32VectorCoder, F32VectorCoding, VectorSimilarity, int8};
+
+    const ALL_F32_CODINGS: [F32VectorCoding; 15] = [
+        F32VectorCoding::F32,
+        F32VectorCoding::F16,
+        F32VectorCoding::TLVQ1,
+        F32VectorCoding::TLVQ2,
+        F32VectorCoding::TLVQ4,
+        F32VectorCoding::TLVQ8,
+        F32VectorCoding::RaBitQ,
+        F32VectorCoding::QuIVer,
+        F32VectorCoding::TurboQuantM1,
+        F32VectorCoding::TurboQuantM2,
+        F32VectorCoding::TurboQuantM4,
+        F32VectorCoding::TurboQuantM8,
+        F32VectorCoding::RSLM1A,
+        F32VectorCoding::RSLM2A,
+        F32VectorCoding::RSLM4A,
+    ];
+
+    fn assert_panics<R>(label: &str, f: impl FnOnce() -> R) {
+        assert!(
+            catch_unwind(AssertUnwindSafe(f)).is_err(),
+            "{label} did not panic"
+        );
+    }
+
+    #[test]
+    fn coders_reject_wrong_lengths() {
+        const DIM: usize = 32;
+        let valid: Vec<f32> = (0..DIM).map(|i| (i as f32 + 1.0) * 0.05).collect();
+        let short_vec = vec![0.1f32; DIM - 1];
+        let long_vec = vec![0.1f32; DIM + 1];
+
+        for coding in ALL_F32_CODINGS {
+            let coder = coding.coder(DIM);
+            assert_eq!(coder.dimensions(), DIM, "{coding}");
+            let encoded = coder.encode(&valid);
+            assert_eq!(encoded.len(), coder.byte_len(), "{coding}");
+            assert_eq!(coder.decode(&encoded).len(), DIM, "{coding}");
+
+            let short_bytes = vec![0u8; coder.byte_len() - 1];
+            let long_bytes = vec![0u8; coder.byte_len() + 1];
+
+            // encode: wrong input length
+            assert_panics(&format!("{coding} encode short input"), || {
+                coder.encode(&short_vec)
+            });
+            assert_panics(&format!("{coding} encode long input"), || {
+                coder.encode(&long_vec)
+            });
+
+            // encode_to: wrong input or output length
+            assert_panics(&format!("{coding} encode_to short input"), || {
+                let mut out = vec![0u8; coder.byte_len()];
+                coder.encode_to(&short_vec, &mut out);
+            });
+            assert_panics(&format!("{coding} encode_to long input"), || {
+                let mut out = vec![0u8; coder.byte_len()];
+                coder.encode_to(&long_vec, &mut out);
+            });
+            assert_panics(&format!("{coding} encode_to short out"), || {
+                let mut out = vec![0u8; coder.byte_len() - 1];
+                coder.encode_to(&valid, &mut out);
+            });
+            assert_panics(&format!("{coding} encode_to long out"), || {
+                let mut out = vec![0u8; coder.byte_len() + 1];
+                coder.encode_to(&valid, &mut out);
+            });
+
+            // decode: wrong encoded length
+            assert_panics(&format!("{coding} decode short input"), || {
+                coder.decode(&short_bytes)
+            });
+            assert_panics(&format!("{coding} decode long input"), || {
+                coder.decode(&long_bytes)
+            });
+
+            // decode_to: wrong encoded or output length
+            assert_panics(&format!("{coding} decode_to short input"), || {
+                let mut out = vec![0.0f32; DIM];
+                coder.decode_to(&short_bytes, &mut out);
+            });
+            assert_panics(&format!("{coding} decode_to long input"), || {
+                let mut out = vec![0.0f32; DIM];
+                coder.decode_to(&long_bytes, &mut out);
+            });
+            assert_panics(&format!("{coding} decode_to short out"), || {
+                let mut out = vec![0.0f32; DIM - 1];
+                coder.decode_to(&encoded, &mut out);
+            });
+            assert_panics(&format!("{coding} decode_to long out"), || {
+                let mut out = vec![0.0f32; DIM + 1];
+                coder.decode_to(&encoded, &mut out);
+            });
+        }
+
+        // Also check I8 coder directly.
+        let i8_coder = int8::VectorCoder::new(DIM);
+        let i8_valid: Vec<i8> = (0..DIM).map(|i| (i as i8).wrapping_sub(16)).collect();
+        let i8_enc = i8_coder.encode(&i8_valid);
+        assert_panics("i8 encode short", || i8_coder.encode(&[1i8; DIM - 1]));
+        assert_panics("i8 encode long", || i8_coder.encode(&[1i8; DIM + 1]));
+        assert_panics("i8 encode_to short out", || {
+            let mut out = vec![0u8; i8_coder.byte_len() - 1];
+            i8_coder.encode_to(&i8_valid, &mut out);
+        });
+        assert_panics("i8 encode_to long out", || {
+            let mut out = vec![0u8; i8_coder.byte_len() + 1];
+            i8_coder.encode_to(&i8_valid, &mut out);
+        });
+        assert_panics("i8 decode short", || {
+            F32VectorCoding::I8
+                .coder(DIM)
+                .decode(&vec![0u8; i8_enc.len() - 1])
+        });
+        assert_panics("i8 decode long", || {
+            F32VectorCoding::I8
+                .coder(DIM)
+                .decode(&vec![0u8; i8_enc.len() + 1])
+        });
+        assert_panics("i8 decode_to long out", || {
+            let mut out = vec![0.0f32; DIM + 1];
+            F32VectorCoding::I8.coder(DIM).decode_to(&i8_enc, &mut out);
+        });
+    }
+
+    #[test]
+    fn distances_reject_wrong_lengths() {
+        const DIM: usize = 32;
+        let query: Vec<f32> = (0..DIM).map(|i| (i as f32 + 1.0) * 0.05).collect();
+
+        for coding in ALL_F32_CODINGS {
+            let coder = coding.coder(DIM);
+            let encoded = coder.encode(&query);
+            let short = vec![0u8; encoded.len() - 1];
+            let long = vec![0u8; encoded.len() + 1];
+
+            for sim in VectorSimilarity::all() {
+                if let Some(sym) = coding.distance_symmetric(sim, DIM) {
+                    assert_panics(&format!("{coding} {sim} sym short query"), || {
+                        sym.distance(&short, &encoded)
+                    });
+                    assert_panics(&format!("{coding} {sim} sym long query"), || {
+                        sym.distance(&long, &encoded)
+                    });
+                    assert_panics(&format!("{coding} {sim} sym short doc"), || {
+                        sym.distance(&encoded, &short)
+                    });
+                    assert_panics(&format!("{coding} {sim} sym long doc"), || {
+                        sym.distance(&encoded, &long)
+                    });
+                    assert_panics(&format!("{coding} {sim} sym bulk wrong out"), || {
+                        let mut out = [0.0f64; 2];
+                        sym.bulk_distance(&encoded, &[encoded.as_slice()], &mut out);
+                    });
+                    assert_panics(&format!("{coding} {sim} sym bulk short query"), || {
+                        let mut out = [0.0f64; 0];
+                        sym.bulk_distance(&short, &[], &mut out);
+                    });
+                }
+
+                if coding
+                    .query_distance_symmetric(sim, DIM, encoded.as_slice())
+                    .is_some()
+                {
+                    assert_panics(&format!("{coding} {sim} qsym short query"), || {
+                        coding.query_distance_symmetric(sim, DIM, short.as_slice())
+                    });
+                    assert_panics(&format!("{coding} {sim} qsym long query"), || {
+                        coding.query_distance_symmetric(sim, DIM, long.as_slice())
+                    });
+                    let qsym = coding
+                        .query_distance_symmetric(sim, DIM, encoded.as_slice())
+                        .unwrap();
+                    assert_panics(&format!("{coding} {sim} qsym short doc"), || {
+                        qsym.distance(&short)
+                    });
+                    assert_panics(&format!("{coding} {sim} qsym long doc"), || {
+                        qsym.distance(&long)
+                    });
+                    assert_panics(&format!("{coding} {sim} qsym bulk wrong out"), || {
+                        let mut out = [0.0f64; 2];
+                        qsym.bulk_distance(&[encoded.as_slice()], &mut out);
+                    });
+                }
+
+                let asym = coding.query_distance_asymmetric(sim, query.as_slice());
+                assert_panics(&format!("{coding} {sim} asym short doc"), || {
+                    asym.distance(&short)
+                });
+                assert_panics(&format!("{coding} {sim} asym long doc"), || {
+                    asym.distance(&long)
+                });
+                assert_panics(&format!("{coding} {sim} asym est short doc"), || {
+                    asym.estimated_distance(&short)
+                });
+                assert_panics(&format!("{coding} {sim} asym est long doc"), || {
+                    asym.estimated_distance(&long)
+                });
+                assert_panics(&format!("{coding} {sim} asym bulk wrong out"), || {
+                    let mut out = [0.0f64; 2];
+                    asym.bulk_distance(&[encoded.as_slice()], &mut out);
+                });
+            }
+        }
+
+        // Also check I8 symmetric distances.
+        let i8_vec: Vec<i8> = (0..DIM).map(|i| (i as i8).wrapping_sub(16)).collect();
+        let i8_enc = int8::VectorCoder::new(DIM).encode(&i8_vec);
+        let short = vec![0u8; i8_enc.len() - 1];
+        let long = vec![0u8; i8_enc.len() + 1];
+        for sim in VectorSimilarity::all() {
+            let sym = F32VectorCoding::I8.distance_symmetric(sim, DIM).unwrap();
+            assert_panics(&format!("i8 {sim} sym short"), || {
+                sym.distance(&short, &i8_enc)
+            });
+            assert_panics(&format!("i8 {sim} sym long"), || {
+                sym.distance(&i8_enc, &long)
+            });
+            assert_panics(&format!("i8 {sim} qsym short query"), || {
+                F32VectorCoding::I8.query_distance_symmetric(sim, DIM, short.as_slice())
+            });
+            assert_panics(&format!("i8 {sim} qsym long query"), || {
+                F32VectorCoding::I8.query_distance_symmetric(sim, DIM, long.as_slice())
+            });
+            let qsym = F32VectorCoding::I8
+                .query_distance_symmetric(sim, DIM, i8_enc.as_slice())
+                .unwrap();
+            assert_panics(&format!("i8 {sim} qsym short doc"), || {
+                qsym.distance(&short)
+            });
+            assert_panics(&format!("i8 {sim} qsym long doc"), || qsym.distance(&long));
+        }
+    }
+
+    /// Sub-byte packed coders must preserve exact non-multiple-of-8 dimensions on `dimensions()`
+    /// and `decode()`.
+    #[test]
+    fn sub_byte_coders_preserve_exact_dimensions() {
+        for dim in [1usize, 3, 5, 7, 9, 13, 19, 65, 135] {
+            let v: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.37).sin()).collect();
+            for coding in [
+                F32VectorCoding::TLVQ1,
+                F32VectorCoding::TLVQ2,
+                F32VectorCoding::TLVQ4,
+                F32VectorCoding::RaBitQ,
+                F32VectorCoding::QuIVer,
+                F32VectorCoding::TurboQuantM1,
+                F32VectorCoding::TurboQuantM2,
+                F32VectorCoding::TurboQuantM4,
+            ] {
+                let coder = coding.coder(dim);
+                assert_eq!(coder.dimensions(), dim, "{coding} dim={dim}");
+                let encoded = coder.encode(&v);
+                assert_eq!(encoded.len(), coder.byte_len(), "{coding} dim={dim}");
+                let decoded = coder.decode(&encoded);
+                assert_eq!(decoded.len(), dim, "{coding} dim={dim}");
+            }
+        }
     }
 }

@@ -106,11 +106,12 @@ fn distance_tolerance(similarity: VectorSimilarity) -> f64 {
 fn query_distance_with_kernel(
     k: Kernel,
     similarity: VectorSimilarity,
+    dimensions: usize,
     query: &[u8],
 ) -> QueryDistance<'_> {
     QueryDistance {
         k,
-        ..QueryDistance::new(similarity, Cow::Borrowed(query))
+        ..QueryDistance::new(similarity, dimensions, Cow::Borrowed(query))
     }
 }
 
@@ -171,7 +172,7 @@ fn convert_slice_to_f32_scalar() {
     for len in LENGTHS {
         let v = random_vector(&mut rng, len);
         let mut out = vec![f32::NAN; len];
-        VectorCoder(Kernel::Scalar).convert_slice_to_f32(&v, &mut out);
+        VectorCoder::with_kernel(Kernel::Scalar, len).convert_slice_to_f32(&v, &mut out);
         let expected = v.iter().map(|&d| d as f32).collect::<Vec<_>>();
         assert_eq!(out, expected, "len={len}");
     }
@@ -186,9 +187,9 @@ fn convert_slice_to_f32_simd() {
             inputs.push(("random", random_vector(&mut rng, len)));
             for (name, v) in inputs {
                 let mut scalar = vec![f32::NAN; len];
-                VectorCoder(Kernel::Scalar).convert_slice_to_f32(&v, &mut scalar);
+                VectorCoder::with_kernel(Kernel::Scalar, len).convert_slice_to_f32(&v, &mut scalar);
                 let mut accel = vec![f32::NAN; len];
-                VectorCoder(k).convert_slice_to_f32(&v, &mut accel);
+                VectorCoder::with_kernel(k, len).convert_slice_to_f32(&v, &mut accel);
                 assert_eq!(accel, scalar, "k={k:?} len={len} {name}");
             }
         }
@@ -198,15 +199,16 @@ fn convert_slice_to_f32_simd() {
 #[test]
 #[should_panic]
 fn convert_slice_to_f32_length_mismatch() {
-    VectorCoder::default().convert_slice_to_f32(&[1, 2, 3], &mut [0.0; 2]);
+    VectorCoder::new(3).convert_slice_to_f32(&[1, 2, 3], &mut [0.0; 2]);
 }
 
 #[test]
 fn encode_layout() {
     let mut rng = new_rng();
     for len in LENGTHS {
+        let coder = VectorCoder::new(len);
         let v = random_vector(&mut rng, len);
-        let encoded = VectorCoder::default().encode(&v);
+        let encoded = coder.encode(&v);
         assert_eq!(encoded.len(), len + VectorCoder::HEADER_LEN);
 
         let norm_sq = u32::from_le_bytes(encoded[..4].try_into().unwrap());
@@ -218,7 +220,7 @@ fn encode_layout() {
         );
 
         let mut encoded_to = vec![0xffu8; encoded.len()];
-        VectorCoder::default().encode_to(&v, &mut encoded_to);
+        coder.encode_to(&v, &mut encoded_to);
         assert_eq!(encoded_to, encoded, "len={len}");
     }
 }
@@ -227,11 +229,11 @@ fn encode_layout() {
 fn encode_extreme_norms() {
     // The squared norm of this vector exceeds 2^24 so it can't be exactly represented in f32.
     let v = vec![i8::MIN; LONG_LENGTH];
-    let encoded = VectorCoder::default().encode(&v);
+    let encoded = VectorCoder::new(LONG_LENGTH).encode(&v);
     let norm_sq = u32::from_le_bytes(encoded[..4].try_into().unwrap());
     assert_eq!(norm_sq, 16384 * LONG_LENGTH as u32);
 
-    let encoded = VectorCoder::default().encode(&[0i8; 16]);
+    let encoded = VectorCoder::new(16).encode(&[0i8; 16]);
     assert_eq!(u32::from_le_bytes(encoded[..4].try_into().unwrap()), 0);
 }
 
@@ -244,8 +246,8 @@ fn encode_simd() {
             inputs.push(("random", random_vector(&mut rng, len)));
             for (name, v) in inputs {
                 assert_eq!(
-                    VectorCoder(k).encode(&v),
-                    VectorCoder(Kernel::Scalar).encode(&v),
+                    VectorCoder::with_kernel(k, len).encode(&v),
+                    VectorCoder::with_kernel(Kernel::Scalar, len).encode(&v),
                     "k={k:?} len={len} {name}"
                 );
             }
@@ -257,40 +259,33 @@ fn encode_simd() {
 #[should_panic]
 fn encode_to_wrong_length() {
     let mut out = vec![0u8; 6];
-    VectorCoder::default().encode_to(&[1, 2, 3], &mut out);
+    VectorCoder::new(3).encode_to(&[1, 2, 3], &mut out);
 }
 
 #[test]
 fn f32_coder_lengths() {
-    let coder = VectorCoder::default();
     for dim in [0, 1, 7, 128, 1024] {
-        assert_eq!(coder.byte_len(dim), dim + 4);
-        assert_eq!(coder.dimensions(dim + 4), dim);
-    }
-    // Lengths shorter than the header must not underflow.
-    for byte_len in 0..4 {
-        assert_eq!(coder.dimensions(byte_len), 0);
+        let coder = VectorCoder::new(dim);
+        assert_eq!(coder.byte_len(), dim + 4);
+        assert_eq!(coder.dimensions(), dim);
     }
 }
 
 #[test]
 #[should_panic(expected = "conversion from f32 not supported")]
 fn f32_encode_unsupported() {
-    F32VectorCoder::encode(&VectorCoder::default(), &[0.5, -0.5]);
+    F32VectorCoder::encode(&VectorCoder::new(2), &[0.5, -0.5]);
 }
 
 #[test]
 fn decode_round_trip() {
     let mut rng = new_rng();
     for len in LENGTHS {
+        let coder = VectorCoder::new(len);
         let v = random_vector(&mut rng, len);
-        let encoded = VectorCoder::default().encode(&v);
+        let encoded = coder.encode(&v);
         let expected = v.iter().map(|&d| d as f32).collect::<Vec<_>>();
-        assert_eq!(
-            VectorCoder::default().decode(&encoded),
-            expected,
-            "len={len}"
-        );
+        assert_eq!(coder.decode(&encoded), expected, "len={len}");
     }
 }
 
@@ -299,10 +294,10 @@ fn decode_simd() {
     let mut rng = new_rng();
     for k in Kernel::accelerated() {
         for len in LENGTHS.chain([LONG_LENGTH]) {
-            let encoded = VectorCoder::default().encode(&random_vector(&mut rng, len));
+            let encoded = VectorCoder::new(len).encode(&random_vector(&mut rng, len));
             assert_eq!(
-                VectorCoder(k).decode(&encoded),
-                VectorCoder(Kernel::Scalar).decode(&encoded),
+                VectorCoder::with_kernel(k, len).decode(&encoded),
+                VectorCoder::with_kernel(Kernel::Scalar, len).decode(&encoded),
                 "k={k:?} len={len}"
             );
         }
@@ -312,21 +307,23 @@ fn decode_simd() {
 #[test]
 #[should_panic]
 fn decode_to_wrong_length() {
-    let encoded = VectorCoder::default().encode(&[1, 2, 3]);
-    VectorCoder::default().decode_to(&encoded, &mut [0.0; 2]);
+    let coder = VectorCoder::new(3);
+    let encoded = coder.encode(&[1, 2, 3]);
+    coder.decode_to(&encoded, &mut [0.0; 2]);
 }
 
 #[test]
 fn distance_matches_reference() {
     let mut rng = new_rng();
     for similarity in VectorSimilarity::all() {
-        let dist = Distance::new(similarity);
         for i in 0..1024 {
             let dim = rng.random_range(1..=300);
+            let coder = VectorCoder::new(dim);
+            let dist = Distance::new(similarity, dim);
             let a = random_vector(&mut rng, dim);
             let b = random_vector(&mut rng, dim);
-            let ea = VectorCoder::default().encode(&a);
-            let eb = VectorCoder::default().encode(&b);
+            let ea = coder.encode(&a);
+            let eb = coder.encode(&b);
 
             let expected = ref_distance(similarity, &a, &b);
             let actual = dist.distance(&ea, &eb);
@@ -352,16 +349,17 @@ fn distance_identical_and_opposite() {
             continue;
         }
         let neg = v.iter().map(|&d| -d).collect::<Vec<_>>();
-        let ev = VectorCoder::default().encode(&v);
-        let eneg = VectorCoder::default().encode(&neg);
+        let coder = VectorCoder::new(dim);
+        let ev = coder.encode(&v);
+        let eneg = coder.encode(&neg);
 
-        let l2 = Distance::new(VectorSimilarity::Euclidean);
+        let l2 = Distance::new(VectorSimilarity::Euclidean, dim);
         assert_eq!(l2.distance(&ev, &ev), 0.0, "dim={dim}");
         let expected = 4.0 * ref_inner_product(&v, &v) as f64;
         assert_eq!(l2.distance(&ev, &eneg), expected, "dim={dim}");
 
         // The product of the squared norms is a perfect square so these are exact.
-        let dot = Distance::new(VectorSimilarity::Dot);
+        let dot = Distance::new(VectorSimilarity::Dot, dim);
         assert_eq!(dot.distance(&ev, &ev), 0.0, "dim={dim}");
         assert_eq!(dot.distance(&ev, &eneg), 1.0, "dim={dim}");
     }
@@ -370,14 +368,15 @@ fn distance_identical_and_opposite() {
 #[test]
 fn distance_extremes() {
     for dim in [1, 64, 65, LONG_LENGTH] {
-        let min = VectorCoder::default().encode(&vec![i8::MIN; dim]);
-        let max = VectorCoder::default().encode(&vec![i8::MAX; dim]);
+        let coder = VectorCoder::new(dim);
+        let min = coder.encode(&vec![i8::MIN; dim]);
+        let max = coder.encode(&vec![i8::MAX; dim]);
 
-        let l2 = Distance::new(VectorSimilarity::Euclidean).distance(&min, &max);
+        let l2 = Distance::new(VectorSimilarity::Euclidean, dim).distance(&min, &max);
         assert_eq!(l2, 255.0f64.powi(2) * dim as f64, "dim={dim}");
 
         // The product of the squared norms is a perfect square so this is exact.
-        let dot = Distance::new(VectorSimilarity::Dot).distance(&min, &max);
+        let dot = Distance::new(VectorSimilarity::Dot, dim).distance(&min, &max);
         assert_eq!(dot, 1.0, "dim={dim}");
     }
 }
@@ -386,18 +385,19 @@ fn distance_extremes() {
 fn distance_zero_vector() {
     let mut rng = new_rng();
     for dim in [1, 16, 65, 256] {
-        let zero = VectorCoder::default().encode(&vec![0; dim]);
+        let coder = VectorCoder::new(dim);
+        let zero = coder.encode(&vec![0; dim]);
         let v = random_vector(&mut rng, dim);
-        let ev = VectorCoder::default().encode(&v);
+        let ev = coder.encode(&v);
 
-        let l2 = Distance::new(VectorSimilarity::Euclidean);
+        let l2 = Distance::new(VectorSimilarity::Euclidean, dim);
         assert_eq!(l2.distance(&zero, &zero), 0.0);
         let expected = ref_inner_product(&v, &v) as f64;
         assert_eq!(l2.distance(&zero, &ev), expected);
         assert_eq!(l2.distance(&ev, &zero), expected);
 
         // Cosine is undefined for a zero vector; it must sanitize to the worst score.
-        let dot = Distance::new(VectorSimilarity::Dot);
+        let dot = Distance::new(VectorSimilarity::Dot, dim);
         assert_eq!(dot.distance(&zero, &zero), 1.0);
         assert_eq!(dot.distance(&zero, &ev), 1.0);
         assert_eq!(dot.distance(&ev, &zero), 1.0);
@@ -409,15 +409,21 @@ fn distance_simd() {
     let mut rng = new_rng();
     for k in Kernel::accelerated() {
         for similarity in VectorSimilarity::all() {
-            let scalar = Distance {
-                k: Kernel::Scalar,
-                s: similarity,
-            };
-            let accel = Distance { k, s: similarity };
             for len in LENGTHS.chain([LONG_LENGTH]) {
+                let coder = VectorCoder::new(len);
+                let scalar = Distance {
+                    k: Kernel::Scalar,
+                    s: similarity,
+                    dimensions: len,
+                };
+                let accel = Distance {
+                    k,
+                    s: similarity,
+                    dimensions: len,
+                };
                 for (name, a, b) in test_pairs(&mut rng, len) {
-                    let ea = VectorCoder::default().encode(&a);
-                    let eb = VectorCoder::default().encode(&b);
+                    let ea = coder.encode(&a);
+                    let eb = coder.encode(&b);
                     assert_eq!(
                         accel.distance(&ea, &eb),
                         scalar.distance(&ea, &eb),
@@ -433,17 +439,18 @@ fn distance_simd() {
 fn query_distance_matches_distance() {
     let mut rng = new_rng();
     for similarity in VectorSimilarity::all() {
-        let dist = Distance::new(similarity);
         for _ in 0..256 {
             let dim = rng.random_range(1..=300);
-            let ea = VectorCoder::default().encode(&random_vector(&mut rng, dim));
-            let eb = VectorCoder::default().encode(&random_vector(&mut rng, dim));
+            let coder = VectorCoder::new(dim);
+            let dist = Distance::new(similarity, dim);
+            let ea = coder.encode(&random_vector(&mut rng, dim));
+            let eb = coder.encode(&random_vector(&mut rng, dim));
             let expected = dist.distance(&ea, &eb);
 
-            let borrowed = QueryDistance::new(similarity, Cow::Borrowed(&ea));
+            let borrowed = QueryDistance::new(similarity, dim, Cow::Borrowed(&ea));
             assert_eq!(borrowed.distance(&eb), expected, "{similarity} dim={dim}");
 
-            let owned = QueryDistance::new(similarity, Cow::Owned(ea.clone()));
+            let owned = QueryDistance::new(similarity, dim, Cow::Owned(ea.clone()));
             assert_eq!(owned.distance(&eb), expected, "{similarity} dim={dim}");
         }
     }
@@ -455,11 +462,12 @@ fn query_distance_simd() {
     for k in Kernel::accelerated() {
         for similarity in VectorSimilarity::all() {
             for len in LENGTHS.chain([LONG_LENGTH]) {
+                let coder = VectorCoder::new(len);
                 for (name, a, b) in test_pairs(&mut rng, len) {
-                    let ea = VectorCoder::default().encode(&a);
-                    let eb = VectorCoder::default().encode(&b);
-                    let scalar = query_distance_with_kernel(Kernel::Scalar, similarity, &ea);
-                    let accel = query_distance_with_kernel(k, similarity, &ea);
+                    let ea = coder.encode(&a);
+                    let eb = coder.encode(&b);
+                    let scalar = query_distance_with_kernel(Kernel::Scalar, similarity, len, &ea);
+                    let accel = query_distance_with_kernel(k, similarity, len, &ea);
                     assert_eq!(
                         accel.distance(&eb),
                         scalar.distance(&eb),
@@ -482,40 +490,44 @@ fn coding_string_round_trip() {
 
 #[test]
 fn coding_coder() {
-    let coder = F32VectorCoding::I8.coder();
-    assert_eq!(coder.byte_len(128), 132);
-    assert_eq!(coder.dimensions(132), 128);
+    let coder = F32VectorCoding::I8.coder(128);
+    assert_eq!(coder.byte_len(), 132);
+    assert_eq!(coder.dimensions(), 128);
 
     let v = [1i8, -2, 3, i8::MIN, i8::MAX];
-    let encoded = VectorCoder::default().encode(&v);
-    assert_eq!(coder.decode(&encoded), vec![1.0, -2.0, 3.0, -128.0, 127.0]);
+    let encoded = VectorCoder::new(v.len()).encode(&v);
+    assert_eq!(
+        F32VectorCoding::I8.coder(v.len()).decode(&encoded),
+        vec![1.0, -2.0, 3.0, -128.0, 127.0]
+    );
 }
 
 #[test]
 #[should_panic(expected = "conversion from f32 not supported")]
 fn coding_coder_f32_encode_unsupported() {
-    F32VectorCoding::I8.coder().encode(&[0.5, -0.5]);
+    F32VectorCoding::I8.coder(2).encode(&[0.5, -0.5]);
 }
 
 #[test]
 fn coding_distances() {
     let mut rng = new_rng();
     for similarity in VectorSimilarity::all() {
-        let symmetric = F32VectorCoding::I8
-            .distance_symmetric(similarity)
-            .expect("supports symmetric distance");
         for _ in 0..64 {
             let dim = rng.random_range(1..=300);
+            let coder = VectorCoder::new(dim);
+            let symmetric = F32VectorCoding::I8
+                .distance_symmetric(similarity, dim)
+                .expect("supports symmetric distance");
             let a = random_vector(&mut rng, dim);
             let b = random_vector(&mut rng, dim);
-            let ea = VectorCoder::default().encode(&a);
-            let eb = VectorCoder::default().encode(&b);
+            let ea = coder.encode(&a);
+            let eb = coder.encode(&b);
 
-            let expected = Distance::new(similarity).distance(&ea, &eb);
+            let expected = Distance::new(similarity, dim).distance(&ea, &eb);
             assert_eq!(symmetric.distance(&ea, &eb), expected, "{similarity}");
 
             let query = F32VectorCoding::I8
-                .query_distance_symmetric(similarity, ea.as_slice())
+                .query_distance_symmetric(similarity, dim, ea.as_slice())
                 .expect("supports symmetric distance");
             assert_eq!(query.distance(&eb), expected, "{similarity}");
 

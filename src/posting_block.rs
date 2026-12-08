@@ -282,14 +282,13 @@ impl PostingBlockMut {
     }
 }
 
-/// Encode a series of input `(id, float vector)` tuples where each vector is of `dim` length using
-/// `coder` and pack them into a posting block.
+/// Encode a series of input `(id, float vector)` tuples using `coder` and pack them into a
+/// posting block.
 pub fn encode_f32(
     vectors: impl ExactSizeIterator<Item = (i64, impl AsRef<[f32]>)>,
     coder: &dyn F32VectorCoder,
-    dim: usize,
 ) -> Vec<u8> {
-    let vector_len = coder.byte_len(dim);
+    let vector_len = coder.byte_len();
     PostingBlockMeta::encode_block(
         vector_len,
         vectors.map(|(id, v)| (id, coder.encode(v.as_ref()))),
@@ -541,18 +540,18 @@ mod tests {
 
     #[test]
     fn encode_f32_empty_produces_empty_bytes() {
-        let coder = vectors::F32VectorCoding::F32.coder();
+        let coder = vectors::F32VectorCoding::F32.coder(4);
         let input: Vec<(i64, Vec<f32>)> = vec![];
-        let result = encode_f32(input.into_iter(), coder.as_ref(), 4);
+        let result = encode_f32(input.into_iter(), coder.as_ref());
         assert!(result.is_empty());
     }
 
     #[test]
     fn encode_f32_single_entry_roundtrip() {
-        let coder = vectors::F32VectorCoding::F32.coder();
+        let coder = vectors::F32VectorCoding::F32.coder(4);
         let input = vec![(1i64, vec![1.0f32, 2.0, 3.0, 4.0])];
-        let result = encode_f32(input.into_iter(), coder.as_ref(), 4);
-        let block = PostingBlock::new(&result, coder.byte_len(4)).unwrap();
+        let result = encode_f32(input.into_iter(), coder.as_ref());
+        let block = PostingBlock::new(&result, coder.byte_len()).unwrap();
         assert_eq!(block.len(), 1);
         let (id, vec_bytes) = block.iter().next().unwrap();
         assert_eq!(id, 1);
@@ -561,14 +560,14 @@ mod tests {
 
     #[test]
     fn encode_f32_multiple_entries_roundtrip() {
-        let coder = vectors::F32VectorCoding::F32.coder();
+        let coder = vectors::F32VectorCoding::F32.coder(4);
         let input = vec![
             (1i64, vec![1.0f32, 0.0, 0.0, 0.0]),
             (5i64, vec![0.0, 2.0, 0.0, 0.0]),
             (10i64, vec![0.0, 0.0, 3.0, 0.0]),
         ];
-        let result = encode_f32(input.into_iter(), coder.as_ref(), 4);
-        let block = PostingBlock::new(&result, coder.byte_len(4)).unwrap();
+        let result = encode_f32(input.into_iter(), coder.as_ref());
+        let block = PostingBlock::new(&result, coder.byte_len()).unwrap();
         assert_eq!(block.len(), 3);
         let entries: Vec<_> = block.iter().collect();
         assert_eq!(entries[0].0, 1);
@@ -581,13 +580,13 @@ mod tests {
 
     #[test]
     fn encode_f32_output_length_matches_entry_count() {
-        let coder = vectors::F32VectorCoding::F32.coder();
+        let coder = vectors::F32VectorCoding::F32.coder(4);
         let n = 5usize;
         let input: Vec<(i64, Vec<f32>)> = (0..n as i64).map(|i| (i, vec![i as f32; 4])).collect();
-        let result = encode_f32(input.into_iter(), coder.as_ref(), 4);
+        let result = encode_f32(input.into_iter(), coder.as_ref());
         assert_eq!(
             result.len(),
-            n * (coder.byte_len(4) + std::mem::size_of::<i64>())
+            n * (coder.byte_len() + std::mem::size_of::<i64>())
         );
     }
 
@@ -595,10 +594,10 @@ mod tests {
     fn encode_f32_stores_vector_verbatim() {
         // The coder no longer normalizes on encode; callers are responsible for preparing the
         // vector (see `vectors::prepare_vector`). The stored vector must match the input exactly.
-        let coder = vectors::F32VectorCoding::F32.coder();
+        let coder = vectors::F32VectorCoding::F32.coder(4);
         let input = vec![(1i64, vec![3.0f32, 4.0, 0.0, 0.0])];
-        let result = encode_f32(input.into_iter(), coder.as_ref(), 4);
-        let block = PostingBlock::new(&result, coder.byte_len(4)).unwrap();
+        let result = encode_f32(input.into_iter(), coder.as_ref());
+        let block = PostingBlock::new(&result, coder.byte_len()).unwrap();
         let (_, vec_bytes) = block.iter().next().unwrap();
         let decoded = decode_f32_vec(vec_bytes);
         assert_eq!(decoded, vec![3.0f32, 4.0, 0.0, 0.0]);
@@ -606,14 +605,14 @@ mod tests {
 
     #[test]
     fn encode_f32_lookup_on_result() {
-        let coder = vectors::F32VectorCoding::F32.coder();
+        let coder = vectors::F32VectorCoding::F32.coder(4);
         let input = vec![
             (1i64, vec![1.0f32, 0.0, 0.0, 0.0]),
             (3i64, vec![0.0, 1.0, 0.0, 0.0]),
             (7i64, vec![0.0, 0.0, 1.0, 0.0]),
         ];
-        let result = encode_f32(input.into_iter(), coder.as_ref(), 4);
-        let block = PostingBlock::new(&result, coder.byte_len(4)).unwrap();
+        let result = encode_f32(input.into_iter(), coder.as_ref());
+        let block = PostingBlock::new(&result, coder.byte_len()).unwrap();
         assert!(block.lookup(1).is_some());
         assert!(block.lookup(3).is_some());
         assert!(block.lookup(7).is_some());

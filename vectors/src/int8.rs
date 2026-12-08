@@ -89,26 +89,46 @@ impl Default for Kernel {
 /// Encoded vectors consist of a little-endian `u32` squared l2 norm followed by the raw vector.
 /// Inner products are accumulated in `i32` so vectors are limited to 131071 dimensions, the most
 /// that can be represented if every component is `i8::MIN`.
-#[derive(Debug, Copy, Clone, Default)]
-pub struct VectorCoder(Kernel);
+#[derive(Debug, Copy, Clone)]
+pub struct VectorCoder {
+    dimensions: usize,
+    kernel: Kernel,
+}
 
 impl VectorCoder {
     const HEADER_LEN: usize = std::mem::size_of::<u32>();
 
+    /// Create a new `i8` vector coder for vectors of length `dimensions`.
+    pub fn new(dimensions: usize) -> Self {
+        Self {
+            dimensions,
+            kernel: Kernel::default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_kernel(kernel: Kernel, dimensions: usize) -> Self {
+        Self { dimensions, kernel }
+    }
+
     /// Encode `vector` in the `i8` format.
     ///
     /// This format extends the raw vector with additional information.
+    ///
+    /// *Panics* if `vector.len() != self.dimensions()`.
     pub fn encode(&self, vector: &[i8]) -> Vec<u8> {
-        let mut out = vec![0u8; self.byte_len(vector.len())];
+        let mut out = vec![0u8; self.byte_len()];
         self.encode_to(vector, &mut out);
         out
     }
 
     /// Encode `vector` to `out` in the `i8` format.
     ///
-    /// `out` must be exactly `VectorCoder::encoded_len(vector.len())` bytes long.
+    /// *Panics* if `vector.len() != self.dimensions()` or `out.len() != self.byte_len()`.
     pub fn encode_to(&self, vector: &[i8], out: &mut [u8]) {
-        let l2_norm_sq = inner_product(self.0, vector, vector) as u32;
+        assert_eq!(vector.len(), self.dimensions);
+        assert_eq!(out.len(), self.byte_len());
+        let l2_norm_sq = inner_product(self.kernel, vector, vector) as u32;
 
         let (header, vector_bytes) = out.split_at_mut(Self::HEADER_LEN);
         header.copy_from_slice(&l2_norm_sq.to_le_bytes());
@@ -119,10 +139,13 @@ impl VectorCoder {
     ///
     /// This is equivalent to looping and casting each element but may be accelerated based on the
     /// local architecture.
+    ///
+    /// *Panics* if `vector.len() != self.dimensions()` or `out.len() != self.dimensions()`.
     #[inline]
     pub fn convert_slice_to_f32(&self, vector: &[i8], out: &mut [f32]) {
-        assert_eq!(vector.len(), out.len());
-        match self.0 {
+        assert_eq!(vector.len(), self.dimensions);
+        assert_eq!(out.len(), self.dimensions);
+        match self.kernel {
             Kernel::Scalar => scalar::decode_to_f32(vector, out),
             // NEON is on by default on aarch64, and it does a fine job auto-vectorizing.
             #[cfg(target_arch = "aarch64")]
@@ -140,18 +163,18 @@ impl F32VectorCoder for VectorCoder {
         panic!("conversion from f32 not supported for i8 vectors")
     }
 
-    fn byte_len(&self, dimensions: usize) -> usize {
-        dimensions + Self::HEADER_LEN
+    fn byte_len(&self) -> usize {
+        self.dimensions + Self::HEADER_LEN
     }
 
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]) {
-        let vector_len = self.dimensions(encoded.len());
-        assert_eq!(vector_len, out.len());
+        assert_eq!(encoded.len(), self.byte_len());
+        assert_eq!(out.len(), self.dimensions);
         self.convert_slice_to_f32(bytemuck::cast_slice(&encoded[Self::HEADER_LEN..]), out)
     }
 
-    fn dimensions(&self, byte_len: usize) -> usize {
-        byte_len.saturating_sub(Self::HEADER_LEN)
+    fn dimensions(&self) -> usize {
+        self.dimensions
     }
 }
 
@@ -206,19 +229,28 @@ fn compute_distance(similarity: VectorSimilarity, ip: i32, norms_sq: (u32, u32))
 pub(super) struct Distance {
     k: Kernel,
     s: VectorSimilarity,
+    dimensions: usize,
 }
 
 impl Distance {
-    pub fn new(s: VectorSimilarity) -> Self {
+    pub fn new(s: VectorSimilarity, dimensions: usize) -> Self {
         Self {
             k: Kernel::default(),
             s,
+            dimensions,
         }
+    }
+
+    #[inline]
+    fn byte_len(&self) -> usize {
+        self.dimensions + VectorCoder::HEADER_LEN
     }
 }
 
 impl VectorDistance for Distance {
     fn distance(&self, a: &[u8], b: &[u8]) -> f64 {
+        assert_eq!(a.len(), self.byte_len());
+        assert_eq!(b.len(), self.byte_len());
         let (anorm, av) = decode_vector(a);
         let (bnorm, bv) = decode_vector(b);
         compute_distance(self.s, inner_product(self.k, av, bv), (anorm, bnorm))
@@ -234,7 +266,8 @@ pub(super) struct QueryDistance<'a> {
 }
 
 impl<'a> QueryDistance<'a> {
-    pub fn new(similarity: VectorSimilarity, query: Cow<'a, [u8]>) -> Self {
+    pub fn new(similarity: VectorSimilarity, dimensions: usize, query: Cow<'a, [u8]>) -> Self {
+        assert_eq!(query.len(), dimensions + VectorCoder::HEADER_LEN);
         Self {
             k: Kernel::default(),
             similarity,
@@ -250,6 +283,7 @@ impl<'a> QueryDistance<'a> {
 
 impl QueryVectorDistance for QueryDistance<'_> {
     fn distance(&self, doc: &[u8]) -> f64 {
+        assert_eq!(doc.len(), self.query_vector.len());
         let (dnorm, dv) = decode_vector(doc);
         compute_distance(
             self.similarity,

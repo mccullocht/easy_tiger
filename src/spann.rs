@@ -146,12 +146,19 @@ impl TableIndex {
     }
 
     pub fn new_posting_coder(&self) -> Box<dyn F32VectorCoder> {
-        self.config.posting_coder.coder()
+        self.config
+            .posting_coder
+            .coder(self.head_config().config().dimensions.get())
+    }
+
+    pub fn new_rerank_coder(&self) -> Box<dyn F32VectorCoder> {
+        self.config
+            .rerank_format
+            .coder(self.head_config().config().dimensions.get())
     }
 
     pub fn posting_vector_len(&self) -> usize {
-        self.new_posting_coder()
-            .byte_len(self.head_config().config().dimensions.get())
+        self.new_posting_coder().byte_len()
     }
 
     pub fn from_db(connection: &Arc<Connection>, index_name: &str) -> std::io::Result<Self> {
@@ -226,8 +233,8 @@ impl TableIndex {
         )?;
         let posting_vector_len = spann_config
             .posting_coder
-            .coder()
-            .byte_len(head_dimensions.get());
+            .coder(head_dimensions.get())
+            .byte_len();
         let leaf_page_size = crate::posting_block::leaf_page_max(
             spann_config.max_centroid_len,
             posting_vector_len,

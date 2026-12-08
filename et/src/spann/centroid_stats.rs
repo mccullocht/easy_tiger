@@ -72,7 +72,7 @@ fn print_posting_stats(
     // Collect all of the non-empty centroid ids and their representative vectors.
     let centroids: Vec<(i64, Vec<f32>)> = {
         let mut centroid_vectors = txn_idx.head().high_fidelity_vectors()?;
-        let coder = centroid_vectors.format().coder();
+        let coder = centroid_vectors.new_coder();
         stats
             .assignment_counts_iter()
             .filter(|(_, c)| *c > 0)

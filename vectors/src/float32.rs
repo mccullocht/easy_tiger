@@ -144,12 +144,14 @@ fn normalize_with_norm(vector: &mut [f32], norm: f32) -> f32 {
     max_abs * scaled_norm
 }
 
-#[derive(Debug, Copy, Clone, Default)]
-pub struct VectorCoder;
+#[derive(Debug, Copy, Clone)]
+pub struct VectorCoder {
+    dimensions: usize,
+}
 
 impl VectorCoder {
-    pub fn new() -> Self {
-        Self
+    pub fn new(dimensions: usize) -> Self {
+        Self { dimensions }
     }
 
     fn encode_it(vector: impl ExactSizeIterator<Item = f32>, out: &mut [u8]) {
@@ -160,24 +162,27 @@ impl VectorCoder {
 }
 
 impl F32VectorCoder for VectorCoder {
-    fn byte_len(&self, dimensions: usize) -> usize {
-        dimensions * std::mem::size_of::<f32>()
+    fn byte_len(&self) -> usize {
+        self.dimensions * std::mem::size_of::<f32>()
     }
 
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
+        assert_eq!(vector.len(), self.dimensions);
+        assert_eq!(out.len(), self.byte_len());
         crate::assert_finite_vector(vector);
-        assert!(out.len() >= std::mem::size_of_val(vector));
         Self::encode_it(vector.iter().copied(), out);
     }
 
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]) {
+        assert_eq!(encoded.len(), self.byte_len());
+        assert_eq!(out.len(), self.dimensions);
         for (d, o) in scalar::f32_le_iter(encoded).zip(out.iter_mut()) {
             *o = d
         }
     }
 
-    fn dimensions(&self, byte_len: usize) -> usize {
-        byte_len / std::mem::size_of::<f32>()
+    fn dimensions(&self) -> usize {
+        self.dimensions
     }
 }
 

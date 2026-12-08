@@ -67,10 +67,11 @@ pub fn distance_loss(
         .unwrap_or(query_vectors.len())
         .min(query_vectors.len());
 
-    let rotator = args.rotation.rotator(vectors.elem_stride());
-    let centers = args.centers.load(vectors.elem_stride(), rotator.as_ref())?;
+    let dims = vectors.elem_stride();
+    let rotator = args.rotation.rotator(dims);
+    let centers = args.centers.load(dims, rotator.as_ref())?;
 
-    let coder = args.format.coder();
+    let coder = args.format.coder(dims);
     let num_centers = centers.as_ref().map_or(1, |cs| cs.len());
     let query_scorers = (0..query_limit)
         .into_par_iter()
@@ -87,7 +88,7 @@ pub fn distance_loss(
                     let query = vectors::prepare_vector(&rotated_query, None, false, center);
                     if args.quantize_query {
                         args.format
-                            .query_distance_symmetric(args.similarity, coder.encode(&query))
+                            .query_distance_symmetric(args.similarity, dims, coder.encode(&query))
                             .expect("supports symmetric distance")
                     } else {
                         args.format
@@ -111,8 +112,7 @@ pub fn distance_loss(
         docs: Vec<TileDoc>,
     }
 
-    let dims = vectors.elem_stride();
-    let encoded_len = coder.byte_len(dims);
+    let encoded_len = coder.byte_len();
     let tile_count = vectors.len().div_ceil(DOC_TILE_SIZE);
     let pb = progress_bar(vectors.len(), "scoring");
     let stats = (0..tile_count)

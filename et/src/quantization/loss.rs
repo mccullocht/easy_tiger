@@ -30,7 +30,7 @@ pub fn loss(
     let rotator = args.rotation.rotator(vectors.elem_stride());
     let centers = args.centers.load(vectors.elem_stride(), rotator.as_ref())?;
 
-    let coder = args.format.coder();
+    let coder = args.format.coder(vectors.elem_stride());
     let (abs_error, sq_error, magnitude, residual_magnitude) = (0..vectors.len())
         .into_par_iter()
         .progress_with(progress_bar(vectors.len(), "loss"))

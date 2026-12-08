@@ -484,10 +484,6 @@ impl<'a, const B: usize> TurboPrimaryVector<'a, B> {
         })
     }
 
-    fn dim(&self) -> usize {
-        (self.rep.data.len() * 8) / B
-    }
-
     fn split_tail(&self, dim: usize) -> (usize, Self, Self) {
         let tail_dim = dim & !(packing::block_dim(B) - 1);
         let (headv, tailv) = self.rep.split_at(packing::byte_len(tail_dim, B));
@@ -507,9 +503,10 @@ impl<'a, const B: usize> TurboPrimaryVector<'a, B> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TurboPrimaryCoder<const B: usize> {
     k: Kernel,
+    dimensions: usize,
 }
 
 impl<const B: usize> TurboPrimaryCoder<B> {
@@ -517,20 +514,25 @@ impl<const B: usize> TurboPrimaryCoder<B> {
 
     /// Quantization is similarity-agnostic and does not center; callers apply any normalization or
     /// centering up front (see [`crate::prepare_vector`]).
-    pub fn new() -> Self {
+    pub fn new(dimensions: usize) -> Self {
         #[allow(clippy::let_unit_value)]
         let _ = Self::B_CHECK;
         Self {
             k: Kernel::default(),
+            dimensions,
         }
     }
 
     #[cfg(test)]
-    fn with_kernel(k: Kernel) -> Self {
+    fn with_kernel(k: Kernel, dimensions: usize) -> Self {
         assert!(k.is_available(), "{k:?}");
         #[allow(clippy::let_unit_value)]
         let _ = Self::B_CHECK;
-        Self { k }
+        Self { k, dimensions }
+    }
+
+    pub(crate) const fn encoded_byte_len(dimensions: usize) -> usize {
+        PrimaryVectorHeader::LEN + packing::byte_len(dimensions, B)
     }
 
     fn encode_parts(k: Kernel, vector: &[f32]) -> (PrimaryVectorHeader, Vec<u8>) {
@@ -687,16 +689,20 @@ fn encode_i8_with_kernel(k: Kernel, vector: &[i8], similarity: VectorSimilarity)
 
 impl<const B: usize> F32VectorCoder for TurboPrimaryCoder<B> {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
+        assert_eq!(vector.len(), self.dimensions);
+        assert_eq!(out.len(), self.byte_len());
         let (header_bytes, vector_bytes) = PrimaryVectorHeader::split_output_buf(out).unwrap();
         let header = Self::encode_parts_to(self.k, vector, vector_bytes);
         header.serialize(header_bytes);
     }
 
-    fn byte_len(&self, dimensions: usize) -> usize {
-        PrimaryVectorHeader::LEN + packing::byte_len(dimensions, B)
+    fn byte_len(&self) -> usize {
+        Self::encoded_byte_len(self.dimensions)
     }
 
     fn decode_to(&self, vector: &[u8], out: &mut [f32]) {
+        assert_eq!(vector.len(), self.byte_len());
+        assert_eq!(out.len(), self.dimensions);
         let vector = TurboPrimaryVector::<B>::new(vector).expect("valid primary vector");
         match self.k {
             Kernel::Scalar => scalar::primary_decode::<B>(vector, out),
@@ -707,28 +713,35 @@ impl<const B: usize> F32VectorCoder for TurboPrimaryCoder<B> {
         };
     }
 
-    fn dimensions(&self, byte_len: usize) -> usize {
-        let vector_bytes = byte_len - PrimaryVectorHeader::LEN;
-        (vector_bytes * 8) / B
+    fn dimensions(&self) -> usize {
+        self.dimensions
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct TurboPrimaryDistance<const B: usize> {
     similarity: VectorSimilarity,
+    dimensions: usize,
     inst: Kernel,
 }
 
 impl<const B: usize> TurboPrimaryDistance<B> {
-    pub fn new(similarity: VectorSimilarity) -> Self {
+    pub fn new(similarity: VectorSimilarity, dimensions: usize) -> Self {
         Self {
             similarity,
+            dimensions,
             inst: Kernel::default(),
         }
     }
 
+    #[inline]
+    fn byte_len(&self) -> usize {
+        TurboPrimaryCoder::<B>::encoded_byte_len(self.dimensions)
+    }
+
     #[inline(always)]
     fn distance_internal(&self, query: &TurboPrimaryVector<B>, doc: &[u8]) -> f64 {
+        assert_eq!(doc.len(), self.byte_len());
         let doc = TurboPrimaryVector::<B>::new(doc).unwrap();
         let uint_dot = match self.inst {
             Kernel::Scalar => scalar::dot_u8::<B>(query.rep.data, doc.rep.data),
@@ -737,7 +750,7 @@ impl<const B: usize> TurboPrimaryDistance<B> {
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx512 => unsafe { x86_64::dot_u8_avx512::<B>(query.rep.data, doc.rep.data) },
         };
-        let dot = correct_dot_uint(uint_dot, query.dim(), &query.rep.terms, &doc.rep.terms);
+        let dot = correct_dot_uint(uint_dot, self.dimensions, &query.rep.terms, &doc.rep.terms);
         distance_from_dot_unnormalized(
             self.similarity,
             dot,
@@ -749,11 +762,14 @@ impl<const B: usize> TurboPrimaryDistance<B> {
 
 impl<const B: usize> VectorDistance for TurboPrimaryDistance<B> {
     fn distance(&self, query: &[u8], doc: &[u8]) -> f64 {
+        assert_eq!(query.len(), self.byte_len());
         let query = TurboPrimaryVector::<B>::new(query).unwrap();
         self.distance_internal(&query, doc)
     }
 
     fn bulk_distance(&self, query: &[u8], docs: &[&[u8]], out: &mut [f64]) {
+        assert_eq!(query.len(), self.byte_len());
+        assert_eq!(docs.len(), out.len());
         let query = TurboPrimaryVector::<B>::new(query).unwrap();
         for (doc, out) in docs.iter().zip(out.iter_mut()) {
             *out = self.distance_internal(&query, doc);
@@ -810,6 +826,10 @@ impl<const B: usize> TurboPrimaryQueryDistance<B> {
 
     #[inline(always)]
     fn distance_internal_raw(&self, vector: &[u8]) -> f64 {
+        assert_eq!(
+            vector.len(),
+            TurboPrimaryCoder::<B>::encoded_byte_len(self.query.len())
+        );
         let vector = TurboPrimaryVector::<B>::new(vector).expect("valid primary vector");
         self.distance_internal(&vector)
     }
@@ -841,6 +861,7 @@ impl<const B: usize> QueryVectorDistance for TurboPrimaryQueryDistance<B> {
     }
 
     fn bulk_distance(&self, vectors: &[&[u8]], out: &mut [f64]) {
+        assert_eq!(vectors.len(), out.len());
         for (vector, out) in vectors.iter().zip(out.iter_mut()) {
             *out = self.distance_internal_raw(vector);
         }
@@ -848,6 +869,10 @@ impl<const B: usize> QueryVectorDistance for TurboPrimaryQueryDistance<B> {
 
     // TODO: add tests for this. Right now it is not accurate enough to write good tests.
     fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+        assert_eq!(
+            vector.len(),
+            TurboPrimaryCoder::<B>::encoded_byte_len(self.query.len())
+        );
         let vector = TurboPrimaryVector::<B>::new(vector).expect("valid primary vector");
         let distance = self.distance_internal(&vector);
         let error = self.error_terms.error_bound(&vector).into();
@@ -863,6 +888,7 @@ impl<const B: usize> QueryVectorDistance for TurboPrimaryQueryDistance<B> {
 pub struct TurboPrimaryQueryDistance1 {
     k: Kernel,
     similarity: VectorSimilarity,
+    dimensions: usize,
 
     query: Vec<u8>,
     l2_norm_sq: f32,
@@ -872,15 +898,17 @@ pub struct TurboPrimaryQueryDistance1 {
 
 impl TurboPrimaryQueryDistance1 {
     pub fn new(similarity: VectorSimilarity, query: Cow<'_, [f32]>) -> Self {
+        let dimensions = query.len();
         let k = Kernel::default();
         let (header, query) = TurboPrimaryCoder::<4>::encode_parts(k, query.as_ref());
         let query = packing::bitplane_split4(&query);
         let terms = VectorDecodeTerms::from_primary::<4>(header);
-        let error_terms = ErrorBoundTerms::from_header(&header, query.len() * 2, similarity);
+        let error_terms = ErrorBoundTerms::from_header(&header, dimensions, similarity);
 
         Self {
             k,
             similarity,
+            dimensions,
             query,
             l2_norm_sq: header.l2_norm.powi(2),
             terms,
@@ -890,6 +918,10 @@ impl TurboPrimaryQueryDistance1 {
 
     #[inline(always)]
     fn distance_internal_raw(&self, vector: &[u8]) -> f64 {
+        assert_eq!(
+            vector.len(),
+            TurboPrimaryCoder::<1>::encoded_byte_len(self.dimensions)
+        );
         let vector = TurboPrimaryVector::<1>::new(vector).expect("valid primary vector");
         self.distance_internal(&vector)
     }
@@ -905,12 +937,7 @@ impl TurboPrimaryQueryDistance1 {
             },
             _ => scalar::query4_doc1_bitplane_dot(&self.query, vector.rep.data),
         };
-        let dot = correct_dot_uint(
-            uint8_dot,
-            self.query.len() * 2,
-            &self.terms,
-            &vector.rep.terms,
-        );
+        let dot = correct_dot_uint(uint8_dot, self.dimensions, &self.terms, &vector.rep.terms);
         distance_from_dot_unnormalized(
             self.similarity,
             dot,
@@ -926,6 +953,7 @@ impl QueryVectorDistance for TurboPrimaryQueryDistance1 {
     }
 
     fn bulk_distance(&self, vectors: &[&[u8]], out: &mut [f64]) {
+        assert_eq!(vectors.len(), out.len());
         for (vector, out) in vectors.iter().zip(out.iter_mut()) {
             *out = self.distance_internal_raw(vector);
         }
@@ -933,6 +961,10 @@ impl QueryVectorDistance for TurboPrimaryQueryDistance1 {
 
     // TODO: add tests for this. Right now it is not accurate enough to write good tests.
     fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+        assert_eq!(
+            vector.len(),
+            TurboPrimaryCoder::<1>::encoded_byte_len(self.dimensions)
+        );
         let vector = TurboPrimaryVector::<1>::new(vector).expect("valid primary vector");
         let distance = self.distance_internal(&vector);
         let error = self.error_terms.error_bound(&vector).into();

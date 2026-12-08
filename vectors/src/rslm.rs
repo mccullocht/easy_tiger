@@ -153,13 +153,20 @@ impl LutQueryDistance {
     }
 
     #[inline]
+    fn expected_byte_len(&self) -> usize {
+        Header::LEN + self.lut.len() / 2
+    }
+
+    #[inline]
     fn distance(&self, vector: &[u8]) -> f64 {
+        assert_eq!(vector.len(), self.expected_byte_len());
         let (hdr, v) = Header::decode(vector);
         self.distance_with_header(hdr, v)
     }
 
     #[inline]
     fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+        assert_eq!(vector.len(), self.expected_byte_len());
         let (hdr, v) = Header::decode(vector);
         let error = self.error_mult as f64 * hdr.perp_error as f64;
         EstimatedDistance {
@@ -243,23 +250,38 @@ impl Codebook1 {
 }
 
 /// RSLM1a: 1 bit per dimension using a 4D codebook.
-#[derive(Default)]
-pub struct Coder1;
+pub struct Coder1 {
+    dimensions: usize,
+    dim_sqrt: f32,
+}
+
+impl Coder1 {
+    pub fn new(dimensions: usize) -> Self {
+        assert_eq!(
+            dimensions % 8,
+            0,
+            "RSLM1A requires dimensions to be a multiple of 8, got {dimensions}"
+        );
+        Self {
+            dimensions,
+            dim_sqrt: (dimensions as f32).sqrt(),
+        }
+    }
+
+    const fn encoded_byte_len(dimensions: usize) -> usize {
+        dimensions / 8 + Header::LEN
+    }
+}
 
 impl F32VectorCoder for Coder1 {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
-        assert_eq!(
-            vector.len() % 8,
-            0,
-            "RSLM1A requires dimensions to be a multiple of 8, got {}",
-            vector.len()
-        );
-        assert!(out.len() >= self.byte_len(vector.len()));
+        assert_eq!(vector.len(), self.dimensions);
+        assert_eq!(out.len(), self.byte_len());
         crate::assert_finite_vector(vector);
         let norm = l2_norm(vector);
         assert!(norm.is_finite(), "vector magnitude is not finite");
         let input_scale = if norm > 0.0 {
-            (vector.len() as f32).sqrt() / norm
+            self.dim_sqrt / norm
         } else {
             0.0
         };
@@ -286,16 +308,16 @@ impl F32VectorCoder for Coder1 {
         Header::new(norm, v_dot_q, enc_norm_sq).encode(hdr);
     }
 
-    fn byte_len(&self, dimensions: usize) -> usize {
-        dimensions.div_ceil(8) + Header::LEN
+    fn byte_len(&self) -> usize {
+        Self::encoded_byte_len(self.dimensions)
     }
 
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]) {
-        assert!(out.len() >= self.dimensions(encoded.len()));
+        assert_eq!(encoded.len(), self.byte_len());
+        assert_eq!(out.len(), self.dimensions);
         let (hdr, encoded) = Header::decode(encoded);
         let chunks = out.as_chunks_mut::<8>().0;
-        let n = encoded.len().min(chunks.len());
-        let enc_norm_sq: f32 = encoded[..n]
+        let enc_norm_sq: f32 = encoded
             .iter()
             .map(|&i| Codebook1::SQ_NORMS[i as usize & 0xf] + Codebook1::SQ_NORMS[i as usize >> 4])
             .sum();
@@ -304,7 +326,7 @@ impl F32VectorCoder for Coder1 {
         } else {
             0.0
         };
-        for (&i, o) in encoded[..n].iter().zip(chunks) {
+        for (&i, o) in encoded.iter().zip(chunks) {
             let o = o.as_chunks_mut::<4>().0;
             for (dst, &c) in o[0].iter_mut().zip(&Codebook1::BY_CODE[i as usize & 0xf]) {
                 *dst = c * scale;
@@ -315,8 +337,8 @@ impl F32VectorCoder for Coder1 {
         }
     }
 
-    fn dimensions(&self, byte_len: usize) -> usize {
-        byte_len.saturating_sub(Header::LEN) * 8
+    fn dimensions(&self) -> usize {
+        self.dimensions
     }
 }
 
@@ -433,23 +455,38 @@ impl Codebook2 {
 }
 
 /// RSLM2a: 2 bits per dimension using a 2D codebook.
-#[derive(Default)]
-pub struct Coder2;
+pub struct Coder2 {
+    dimensions: usize,
+    dim_sqrt: f32,
+}
+
+impl Coder2 {
+    pub fn new(dimensions: usize) -> Self {
+        assert_eq!(
+            dimensions % 4,
+            0,
+            "RSLM2A requires dimensions to be a multiple of 4, got {dimensions}"
+        );
+        Self {
+            dimensions,
+            dim_sqrt: (dimensions as f32).sqrt(),
+        }
+    }
+
+    const fn encoded_byte_len(dimensions: usize) -> usize {
+        dimensions / 4 + Header::LEN
+    }
+}
 
 impl F32VectorCoder for Coder2 {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
-        assert_eq!(
-            vector.len() % 4,
-            0,
-            "RSLM2A requires dimensions to be a multiple of 4, got {}",
-            vector.len()
-        );
-        assert!(out.len() >= self.byte_len(vector.len()));
+        assert_eq!(vector.len(), self.dimensions);
+        assert_eq!(out.len(), self.byte_len());
         crate::assert_finite_vector(vector);
         let norm = l2_norm(vector);
         assert!(norm.is_finite(), "vector magnitude is not finite");
         let input_scale = if norm > 0.0 {
-            (vector.len() as f32).sqrt() / norm
+            self.dim_sqrt / norm
         } else {
             0.0
         };
@@ -476,16 +513,16 @@ impl F32VectorCoder for Coder2 {
         Header::new(norm, v_dot_q, enc_norm_sq).encode(hdr);
     }
 
-    fn byte_len(&self, dimensions: usize) -> usize {
-        dimensions.div_ceil(4) + Header::LEN
+    fn byte_len(&self) -> usize {
+        Self::encoded_byte_len(self.dimensions)
     }
 
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]) {
-        assert!(out.len() >= self.dimensions(encoded.len()));
+        assert_eq!(encoded.len(), self.byte_len());
+        assert_eq!(out.len(), self.dimensions);
         let (hdr, encoded) = Header::decode(encoded);
         let chunks = out.as_chunks_mut::<4>().0;
-        let n = encoded.len().min(chunks.len());
-        let enc_norm_sq: f32 = encoded[..n]
+        let enc_norm_sq: f32 = encoded
             .iter()
             .map(|&i| Codebook2::SQ_NORMS[i as usize & 0xf] + Codebook2::SQ_NORMS[i as usize >> 4])
             .sum();
@@ -494,7 +531,7 @@ impl F32VectorCoder for Coder2 {
         } else {
             0.0
         };
-        for (&i, o) in encoded[..n].iter().zip(chunks) {
+        for (&i, o) in encoded.iter().zip(chunks) {
             let o = o.as_chunks_mut::<2>().0;
             for (dst, &c) in o[0].iter_mut().zip(&Codebook2::BY_CODE[i as usize & 0xf]) {
                 *dst = c * scale;
@@ -505,8 +542,8 @@ impl F32VectorCoder for Coder2 {
         }
     }
 
-    fn dimensions(&self, byte_len: usize) -> usize {
-        byte_len.saturating_sub(Header::LEN) * 4
+    fn dimensions(&self) -> usize {
+        self.dimensions
     }
 }
 
@@ -591,23 +628,38 @@ const CB4_SQ_NORMS: [f32; 16] = {
 };
 
 /// RSLM4a: 4 bits per dimension using the 1D 16-entry Gaussian Lloyd-Max codebook (`CODEBOOK4`).
-#[derive(Default)]
-pub struct Coder4;
+pub struct Coder4 {
+    dimensions: usize,
+    dim_sqrt: f32,
+}
+
+impl Coder4 {
+    pub fn new(dimensions: usize) -> Self {
+        assert_eq!(
+            dimensions % 2,
+            0,
+            "RSLM4A requires dimensions to be a multiple of 2, got {dimensions}"
+        );
+        Self {
+            dimensions,
+            dim_sqrt: (dimensions as f32).sqrt(),
+        }
+    }
+
+    const fn encoded_byte_len(dimensions: usize) -> usize {
+        dimensions / 2 + Header::LEN
+    }
+}
 
 impl F32VectorCoder for Coder4 {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
-        assert_eq!(
-            vector.len() % 2,
-            0,
-            "RSLM4A requires dimensions to be a multiple of 2, got {}",
-            vector.len()
-        );
-        assert!(out.len() >= self.byte_len(vector.len()));
+        assert_eq!(vector.len(), self.dimensions);
+        assert_eq!(out.len(), self.byte_len());
         crate::assert_finite_vector(vector);
         let norm = l2_norm(vector);
         assert!(norm.is_finite(), "vector magnitude is not finite");
         let input_scale = if norm > 0.0 {
-            (vector.len() as f32).sqrt() / norm
+            self.dim_sqrt / norm
         } else {
             0.0
         };
@@ -627,16 +679,16 @@ impl F32VectorCoder for Coder4 {
         Header::new(norm, v_dot_q, enc_norm_sq).encode(hdr);
     }
 
-    fn byte_len(&self, dimensions: usize) -> usize {
-        dimensions.div_ceil(2) + Header::LEN
+    fn byte_len(&self) -> usize {
+        Self::encoded_byte_len(self.dimensions)
     }
 
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]) {
-        assert!(out.len() >= self.dimensions(encoded.len()));
+        assert_eq!(encoded.len(), self.byte_len());
+        assert_eq!(out.len(), self.dimensions);
         let (hdr, encoded) = Header::decode(encoded);
         let chunks = out.as_chunks_mut::<2>().0;
-        let n = encoded.len().min(chunks.len());
-        let enc_norm_sq: f32 = encoded[..n]
+        let enc_norm_sq: f32 = encoded
             .iter()
             .map(|&b| CB4_SQ_NORMS[(b & 0x0f) as usize] + CB4_SQ_NORMS[(b >> 4) as usize])
             .sum();
@@ -645,14 +697,14 @@ impl F32VectorCoder for Coder4 {
         } else {
             0.0
         };
-        for (&byte, o) in encoded[..n].iter().zip(chunks) {
+        for (&byte, o) in encoded.iter().zip(chunks) {
             o[0] = CODEBOOK4.decode(byte & 0x0f) * scale;
             o[1] = CODEBOOK4.decode(byte >> 4) * scale;
         }
     }
 
-    fn dimensions(&self, byte_len: usize) -> usize {
-        byte_len.saturating_sub(Header::LEN) * 2
+    fn dimensions(&self) -> usize {
+        self.dimensions
     }
 }
 
@@ -813,11 +865,13 @@ impl QueryDistance4 {
 
 impl QueryVectorDistance for QueryDistance4 {
     fn distance(&self, vector: &[u8]) -> f64 {
+        assert_eq!(vector.len(), Coder4::encoded_byte_len(self.query_i8.len()));
         let (hdr, v) = Header::decode(vector);
         self.distance_with_header(hdr, v)
     }
 
     fn estimated_distance(&self, vector: &[u8]) -> EstimatedDistance {
+        assert_eq!(vector.len(), Coder4::encoded_byte_len(self.query_i8.len()));
         let (hdr, v) = Header::decode(vector);
         let error = self.error_mult as f64 * hdr.perp_error as f64;
         EstimatedDistance {
@@ -910,11 +964,12 @@ mod test {
     #[test]
     fn encode_byte_len_and_buffer() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0001);
-        let coder = F32VectorCoding::RSLM1A.coder();
         for dim in [8, 16, 64, 128, 256, 512, 768, 1024] {
+            let coder = F32VectorCoding::RSLM1A.coder(dim);
             let v = unit_normal_vec(&mut rng, dim);
             let expected_len = dim.div_ceil(8) + Header::LEN;
-            assert_eq!(coder.byte_len(dim), expected_len, "dim={dim}");
+            assert_eq!(coder.byte_len(), expected_len, "dim={dim}");
+            assert_eq!(coder.dimensions(), dim, "dim={dim}");
 
             let encoded = coder.encode(&v);
             assert_eq!(encoded.len(), expected_len, "dim={dim}");
@@ -932,9 +987,9 @@ mod test {
     #[test]
     fn encode_header_and_codes() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0002);
-        let coder = Coder1;
 
         for dim in [64, 128, 256, 512] {
+            let coder = Coder1::new(dim);
             for trial in 0..32 {
                 let v = unit_normal_vec(&mut rng, dim);
                 let encoded = coder.encode(&v);
@@ -1009,8 +1064,8 @@ mod test {
     #[test]
     fn encode_header_non_unit_norm() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0009);
-        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 256;
+        let coder = F32VectorCoding::RSLM1A.coder(DIM);
 
         for trial in 0..32 {
             let mag: f32 = rng.random_range(0.1f32..=10.0);
@@ -1056,8 +1111,8 @@ mod test {
     #[test]
     fn dot_self_and_opposite_distance() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0004);
-        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 512;
+        let coder = F32VectorCoding::RSLM1A.coder(DIM);
 
         for trial in 0..128 {
             let v = unit_normal_vec(&mut rng, DIM);
@@ -1097,8 +1152,8 @@ mod test {
     #[test]
     fn dot_distance_ordering() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0005);
-        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 512;
+        let coder = F32VectorCoding::RSLM1A.coder(DIM);
         const RHOS: [f32; 4] = [0.8, 0.3, 0.0, -0.8];
 
         for trial in 0..128 {
@@ -1140,11 +1195,11 @@ mod test {
     #[test]
     fn dot_distance_accuracy_correlated() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0006);
-        let coder = F32VectorCoding::RSLM1A.coder();
         let exact_fn = VectorSimilarity::Dot.distance_f32();
         const TRIALS: usize = 512;
 
         for dim in [256, 512] {
+            let coder = F32VectorCoding::RSLM1A.coder(dim);
             let mut exacts = Vec::with_capacity(TRIALS);
             let mut ests = Vec::with_capacity(TRIALS);
             let mut bias = 0.0f64;
@@ -1192,11 +1247,11 @@ mod test {
     #[test]
     fn dot_distance_random_independent_pairs() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0007);
-        let coder = Coder1;
         let exact_fn = VectorSimilarity::Dot.distance_f32();
         const TRIALS: usize = 128;
 
         for dim in [128, 256, 512, 768] {
+            let coder = Coder1::new(dim);
             let mut mae = 0.0f64;
             for trial in 0..TRIALS {
                 let q = unit_normal_vec(&mut rng, dim);
@@ -1226,8 +1281,8 @@ mod test {
     #[test]
     fn dot_bulk_distance_matches_single() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_0008);
-        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 256;
+        let coder = F32VectorCoding::RSLM1A.coder(DIM);
 
         let q = unit_normal_vec(&mut rng, DIM);
         let qd =
@@ -1249,8 +1304,8 @@ mod test {
     #[test]
     fn euclidean_self_distance() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_000a);
-        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 512;
+        let coder = F32VectorCoding::RSLM1A.coder(DIM);
 
         for trial in 0..64 {
             let v = standard_normal_vec(&mut rng, DIM);
@@ -1271,8 +1326,8 @@ mod test {
     #[test]
     fn euclidean_distance_ordering() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_000b);
-        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 512;
+        let coder = F32VectorCoding::RSLM1A.coder(DIM);
 
         for trial in 0..128 {
             let q = standard_normal_vec(&mut rng, DIM);
@@ -1309,11 +1364,11 @@ mod test {
     #[test]
     fn euclidean_distance_accuracy() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_000c);
-        let coder = F32VectorCoding::RSLM1A.coder();
         let exact_fn = VectorSimilarity::Euclidean.distance_f32();
         const TRIALS: usize = 256;
 
         for dim in [256, 512] {
+            let coder = F32VectorCoding::RSLM1A.coder(dim);
             let mut exacts = Vec::with_capacity(TRIALS);
             let mut ests = Vec::with_capacity(TRIALS);
             let mut norm_bias = 0.0f64;
@@ -1363,8 +1418,8 @@ mod test {
     #[test]
     fn euclidean_bulk_distance_matches_single() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_000d);
-        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 256;
+        let coder = F32VectorCoding::RSLM1A.coder(DIM);
 
         let q = standard_normal_vec(&mut rng, DIM);
         let qd = F32VectorCoding::RSLM1A
@@ -1389,8 +1444,8 @@ mod test {
     #[test]
     fn centered_dot_distance() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_000e);
-        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 512;
+        let coder = F32VectorCoding::RSLM1A.coder(DIM);
         const TRIALS: usize = 128;
 
         // Shared mean direction, like real embeddings whose vectors lie in a cone.
@@ -1431,8 +1486,8 @@ mod test {
     #[test]
     fn centered_euclidean_distance() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x251a_000f);
-        let coder = F32VectorCoding::RSLM1A.coder();
         const DIM: usize = 512;
+        let coder = F32VectorCoding::RSLM1A.coder(DIM);
         const TRIALS: usize = 64;
 
         let center: Vec<f32> = standard_normal_vec(&mut rng, DIM)
@@ -1494,7 +1549,7 @@ mod test {
                 .into_iter()
                 .enumerate()
             {
-                let coder = coding.coder();
+                let coder = coding.coder(DIM);
                 let mut z1 = 0usize;
                 let mut z2 = 0usize;
                 let mut z3 = 0usize;
@@ -1571,12 +1626,13 @@ mod test {
         #[test]
         fn encode_byte_len_and_buffer() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x252a_0001);
-            let coder = F32VectorCoding::RSLM2A.coder();
 
             for dim in [4, 8, 12, 16, 64, 128, 256, 512, 768, 1024] {
+                let coder = F32VectorCoding::RSLM2A.coder(dim);
                 let v = unit_normal_vec(&mut rng, dim);
                 let expected_len = dim.div_ceil(4) + Header::LEN;
-                assert_eq!(coder.byte_len(dim), expected_len, "dim={dim}");
+                assert_eq!(coder.byte_len(), expected_len, "dim={dim}");
+                assert_eq!(coder.dimensions(), dim, "dim={dim}");
 
                 let encoded = coder.encode(&v);
                 assert_eq!(encoded.len(), expected_len, "dim={dim}");
@@ -1591,9 +1647,9 @@ mod test {
         #[test]
         fn encode_header_and_codes() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x252a_0002);
-            let coder = Coder2;
 
             for dim in [64, 128, 256, 512] {
+                let coder = Coder2::new(dim);
                 for trial in 0..32 {
                     let v = unit_normal_vec(&mut rng, dim);
                     let encoded = coder.encode(&v);
@@ -1663,8 +1719,8 @@ mod test {
         #[test]
         fn encode_header_non_unit_norm() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x252a_0003);
-            let coder = F32VectorCoding::RSLM2A.coder();
             const DIM: usize = 256;
+            let coder = F32VectorCoding::RSLM2A.coder(DIM);
 
             for trial in 0..32 {
                 let mag: f32 = rng.random_range(0.1f32..=10.0);
@@ -1710,8 +1766,8 @@ mod test {
         #[test]
         fn dot_self_and_opposite_distance() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x252a_0004);
-            let coder = F32VectorCoding::RSLM2A.coder();
             const DIM: usize = 512;
+            let coder = F32VectorCoding::RSLM2A.coder(DIM);
 
             for trial in 0..128 {
                 let v = unit_normal_vec(&mut rng, DIM);
@@ -1748,8 +1804,8 @@ mod test {
         #[test]
         fn dot_distance_ordering() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x252a_0005);
-            let coder = F32VectorCoding::RSLM2A.coder();
             const DIM: usize = 512;
+            let coder = F32VectorCoding::RSLM2A.coder(DIM);
             const RHOS: [f32; 4] = [0.8, 0.3, 0.0, -0.8];
 
             for trial in 0..128 {
@@ -1791,12 +1847,12 @@ mod test {
         #[test]
         fn dot_distance_accuracy_correlated() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x252a_0006);
-            let coder2 = F32VectorCoding::RSLM2A.coder();
-            let coder1 = F32VectorCoding::RSLM1A.coder();
             let exact_fn = VectorSimilarity::Dot.distance_f32();
             const TRIALS: usize = 512;
 
             for dim in [256, 512] {
+                let coder2 = F32VectorCoding::RSLM2A.coder(dim);
+                let coder1 = F32VectorCoding::RSLM1A.coder(dim);
                 let mut exacts = Vec::with_capacity(TRIALS);
                 let mut ests = Vec::with_capacity(TRIALS);
                 let mut bias = 0.0f64;
@@ -1853,11 +1909,11 @@ mod test {
         #[test]
         fn dot_distance_random_independent_pairs() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x252a_0007);
-            let coder = Coder2;
             let exact_fn = VectorSimilarity::Dot.distance_f32();
             const TRIALS: usize = 128;
 
             for dim in [128, 256, 512, 768] {
+                let coder = Coder2::new(dim);
                 let mut mae = 0.0f64;
                 for trial in 0..TRIALS {
                     let q = unit_normal_vec(&mut rng, dim);
@@ -1887,8 +1943,8 @@ mod test {
         #[test]
         fn euclidean_self_distance() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x252a_0008);
-            let coder = F32VectorCoding::RSLM2A.coder();
             const DIM: usize = 512;
+            let coder = F32VectorCoding::RSLM2A.coder(DIM);
 
             for trial in 0..64 {
                 let v = standard_normal_vec(&mut rng, DIM);
@@ -1909,8 +1965,8 @@ mod test {
         #[test]
         fn euclidean_distance_ordering() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x252a_0009);
-            let coder = F32VectorCoding::RSLM2A.coder();
             const DIM: usize = 512;
+            let coder = F32VectorCoding::RSLM2A.coder(DIM);
 
             for trial in 0..128 {
                 let q = standard_normal_vec(&mut rng, DIM);
@@ -1946,11 +2002,11 @@ mod test {
         #[test]
         fn euclidean_distance_accuracy() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x252a_000a);
-            let coder = F32VectorCoding::RSLM2A.coder();
             let exact_fn = VectorSimilarity::Euclidean.distance_f32();
             const TRIALS: usize = 256;
 
             for dim in [256, 512] {
+                let coder = F32VectorCoding::RSLM2A.coder(dim);
                 let mut exacts = Vec::with_capacity(TRIALS);
                 let mut ests = Vec::with_capacity(TRIALS);
                 let mut norm_bias = 0.0f64;
@@ -1999,8 +2055,8 @@ mod test {
         #[test]
         fn centered_dot_and_euclidean_distance() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x252a_000b);
-            let coder = F32VectorCoding::RSLM2A.coder();
             const DIM: usize = 512;
+            let coder = F32VectorCoding::RSLM2A.coder(DIM);
             const TRIALS: usize = 128;
 
             let mean_dir = unit_normal_vec(&mut rng, DIM);
@@ -2081,11 +2137,15 @@ mod test {
         #[test]
         fn bulk_distance_matches_single() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x252a_000c);
-            let coder = F32VectorCoding::RSLM2A.coder();
             const DIM: usize = 256;
+            let coder = F32VectorCoding::RSLM2A.coder(DIM);
 
             for sim in VectorSimilarity::all() {
-                assert!(F32VectorCoding::RSLM2A.distance_symmetric(sim).is_none());
+                assert!(
+                    F32VectorCoding::RSLM2A
+                        .distance_symmetric(sim, DIM)
+                        .is_none()
+                );
 
                 let q = if sim.angular() {
                     unit_normal_vec(&mut rng, DIM)
@@ -2122,12 +2182,13 @@ mod test {
         #[test]
         fn encode_byte_len_and_buffer() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x254a_0001);
-            let coder = F32VectorCoding::RSLM4A.coder();
 
             for dim in [2, 4, 16, 30, 32, 34, 64, 128, 256, 512, 768, 1024] {
+                let coder = F32VectorCoding::RSLM4A.coder(dim);
                 let v = unit_normal_vec(&mut rng, dim);
                 let expected_len = dim.div_ceil(2) + Header::LEN;
-                assert_eq!(coder.byte_len(dim), expected_len, "dim={dim}");
+                assert_eq!(coder.byte_len(), expected_len, "dim={dim}");
+                assert_eq!(coder.dimensions(), dim, "dim={dim}");
 
                 let encoded = coder.encode(&v);
                 assert_eq!(encoded.len(), expected_len, "dim={dim}");
@@ -2142,9 +2203,9 @@ mod test {
         #[test]
         fn encode_header_and_codes() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x254a_0002);
-            let coder = Coder4;
 
             for dim in [32, 64, 128, 256, 512] {
+                let coder = Coder4::new(dim);
                 for trial in 0..32 {
                     let v = unit_normal_vec(&mut rng, dim);
                     let encoded = coder.encode(&v);
@@ -2194,8 +2255,8 @@ mod test {
         #[test]
         fn encode_header_non_unit_norm() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x254a_0003);
-            let coder = F32VectorCoding::RSLM4A.coder();
             const DIM: usize = 256;
+            let coder = F32VectorCoding::RSLM4A.coder(DIM);
 
             for trial in 0..32 {
                 let mag: f32 = rng.random_range(0.1f32..=10.0);
@@ -2239,11 +2300,11 @@ mod test {
         #[test]
         fn kernels_match_scalar() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x254a_0004);
-            let coder = Coder4;
 
             for dim in [
                 2, 4, 30, 32, 34, 62, 64, 66, 126, 128, 130, 254, 256, 258, 300,
             ] {
+                let coder = Coder4::new(dim);
                 for sim in VectorSimilarity::all() {
                     let q = if sim.angular() {
                         unit_normal_vec(&mut rng, dim)
@@ -2277,8 +2338,8 @@ mod test {
         #[test]
         fn dot_self_and_opposite_distance() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x254a_0005);
-            let coder = F32VectorCoding::RSLM4A.coder();
             const DIM: usize = 512;
+            let coder = F32VectorCoding::RSLM4A.coder(DIM);
 
             for trial in 0..128 {
                 let v = unit_normal_vec(&mut rng, DIM);
@@ -2315,12 +2376,12 @@ mod test {
         #[test]
         fn dot_distance_accuracy_correlated() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x254a_0006);
-            let coder4 = F32VectorCoding::RSLM4A.coder();
-            let coder2 = F32VectorCoding::RSLM2A.coder();
             let exact_fn = VectorSimilarity::Dot.distance_f32();
             const TRIALS: usize = 512;
 
             for dim in [256, 512] {
+                let coder4 = F32VectorCoding::RSLM4A.coder(dim);
+                let coder2 = F32VectorCoding::RSLM2A.coder(dim);
                 let mut exacts = Vec::with_capacity(TRIALS);
                 let mut ests = Vec::with_capacity(TRIALS);
                 let mut bias = 0.0f64;
@@ -2377,11 +2438,11 @@ mod test {
         #[test]
         fn euclidean_distance_accuracy() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x254a_0007);
-            let coder = F32VectorCoding::RSLM4A.coder();
             let exact_fn = VectorSimilarity::Euclidean.distance_f32();
             const TRIALS: usize = 256;
 
             for dim in [256, 512] {
+                let coder = F32VectorCoding::RSLM4A.coder(dim);
                 let mut exacts = Vec::with_capacity(TRIALS);
                 let mut ests = Vec::with_capacity(TRIALS);
                 let mut norm_bias = 0.0f64;
@@ -2429,8 +2490,8 @@ mod test {
         #[test]
         fn centered_dot_and_euclidean_distance() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x254a_0008);
-            let coder = F32VectorCoding::RSLM4A.coder();
             const DIM: usize = 512;
+            let coder = F32VectorCoding::RSLM4A.coder(DIM);
             const TRIALS: usize = 128;
 
             let mean_dir = unit_normal_vec(&mut rng, DIM);
@@ -2511,8 +2572,8 @@ mod test {
         #[test]
         fn estimated_distance_error_bounds() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x254a_0009);
-            let coder = F32VectorCoding::RSLM4A.coder();
             const DIM: usize = 512;
+            let coder = F32VectorCoding::RSLM4A.coder(DIM);
             const TRIALS: usize = 1024;
 
             for sim in VectorSimilarity::all() {
@@ -2575,11 +2636,15 @@ mod test {
         #[test]
         fn bulk_distance_matches_single() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x254a_000a);
-            let coder = F32VectorCoding::RSLM4A.coder();
             const DIM: usize = 256;
+            let coder = F32VectorCoding::RSLM4A.coder(DIM);
 
             for sim in VectorSimilarity::all() {
-                assert!(F32VectorCoding::RSLM4A.distance_symmetric(sim).is_none());
+                assert!(
+                    F32VectorCoding::RSLM4A
+                        .distance_symmetric(sim, DIM)
+                        .is_none()
+                );
 
                 let q = if sim.angular() {
                     unit_normal_vec(&mut rng, DIM)
@@ -2623,8 +2688,8 @@ mod test {
         let mut mean_mse = [0.0f64; 3];
 
         for (idx, (coding, min_cos)) in configs.into_iter().enumerate() {
-            let coder = coding.coder();
-            assert_eq!(coder.dimensions(coder.byte_len(DIM)), DIM, "{coding}");
+            let coder = coding.coder(DIM);
+            assert_eq!(coder.dimensions(), DIM, "{coding}");
 
             // Zero vector roundtrips cleanly to all zeros.
             let zero = vec![0.0f32; DIM];
@@ -2699,11 +2764,10 @@ mod test {
             (F32VectorCoding::RSLM2A, 4),
             (F32VectorCoding::RSLM4A, 2),
         ] {
-            let bad_dim = vec![1.0f32; align + 1];
             assert_panics(
-                &format!("{coding} encode bad dim"),
+                &format!("{coding} coder bad dim"),
                 Box::new(move || {
-                    let _ = coding.coder().encode(&bad_dim);
+                    let _ = coding.coder(align + 1);
                 }),
             );
 
@@ -2715,30 +2779,31 @@ mod test {
                 }),
             );
 
-            let valid = vec![1.0f32; align * 2];
-            let short_len = coding.coder().byte_len(valid.len()) - 1;
+            let dim = align * 2;
+            let valid = vec![1.0f32; dim];
+            let short_len = coding.coder(dim).byte_len() - 1;
             assert_panics(
                 &format!("{coding} encode_to short out"),
                 Box::new(move || {
                     let mut out = vec![0u8; short_len];
-                    coding.coder().encode_to(&valid, &mut out);
+                    coding.coder(dim).encode_to(&valid, &mut out);
                 }),
             );
 
-            let overflow = vec![1e20f32; align * 2];
+            let overflow = vec![1e20f32; dim];
             assert_panics(
                 &format!("{coding} encode norm overflow"),
                 Box::new(move || {
-                    let _ = coding.coder().encode(&overflow);
+                    let _ = coding.coder(dim).encode(&overflow);
                 }),
             );
 
-            let encoded = coding.coder().encode(&vec![1.0f32; align * 2]);
+            let encoded = coding.coder(dim).encode(&vec![1.0f32; dim]);
             assert_panics(
                 &format!("{coding} decode_to short out"),
                 Box::new(move || {
-                    let mut out = vec![0.0f32; align * 2 - 1];
-                    coding.coder().decode_to(&encoded, &mut out);
+                    let mut out = vec![0.0f32; dim - 1];
+                    coding.coder(dim).decode_to(&encoded, &mut out);
                 }),
             );
         }

@@ -90,9 +90,8 @@ pub fn insert_vectors(
         ));
     }
 
-    let posting_format = index.config().posting_coder;
-    let posting_coder = posting_format.coder();
-    let rerank_coder = index.config().rerank_format.coder();
+    let posting_coder = index.new_posting_coder();
+    let rerank_coder = index.new_rerank_coder();
 
     let batch_size = args.batch_size.get();
     let main_progress = progress_bar(count, "inserting vectors");

@@ -342,15 +342,16 @@ mod parallel {
     ) -> Box<dyn QueryVectorDistance> {
         let head_config = txn_idx.index().head_config();
         let similarity = head_config.config().similarity;
-        let head_format = head_config.high_fidelity_table().format();
+        let dimensions = head_config.config().dimensions.get();
+        let head_table = head_config.high_fidelity_table();
         let posting_format = txn_idx.index().config().posting_coder;
-        if head_format == posting_format {
+        if head_table.format() == posting_format {
             posting_format
-                .query_distance_symmetric(similarity, centroid.to_vec())
+                .query_distance_symmetric(similarity, dimensions, centroid.to_vec())
                 .expect("supports symmetric distance")
         } else {
             posting_format
-                .query_distance_asymmetric(similarity, head_format.coder().decode(centroid))
+                .query_distance_asymmetric(similarity, head_table.new_coder().decode(centroid))
         }
     }
 
@@ -499,7 +500,7 @@ mod parallel {
             vec![0.0f32; txn_idx.index().head_config().config().dimensions.get()];
         let mut clustering_vectors = VecVectorStore::with_capacity(scratch_vector.len(), len);
         if txn_idx.index().config().split_rerank_vectors {
-            let coder = txn_idx.index().config().rerank_format.coder();
+            let coder = txn_idx.index().new_rerank_coder();
             let mut cursor = txn_idx
                 .transaction()
                 .open_cursor::<i64, Vec<u8>>(txn_idx.index().raw_vectors_table_name())?;
@@ -511,7 +512,7 @@ mod parallel {
                 clustering_vectors.push(&scratch_vector);
             }
         } else {
-            let coder = txn_idx.index().config().posting_coder.coder();
+            let coder = txn_idx.index().new_posting_coder();
             for v in block.iter().map(|x| x.1) {
                 coder.decode_to(v, &mut scratch_vector);
                 clustering_vectors.push(&scratch_vector);
@@ -1172,7 +1173,7 @@ mod tests {
                     .open_cursor::<i64, Vec<u8>>(self.index.raw_vectors_table_name())
                     .unwrap();
                 let posting_coder = self.index.new_posting_coder();
-                let raw_coder = self.index.config().rerank_format.coder();
+                let raw_coder = self.index.new_rerank_coder();
                 for (id, v) in ids.iter().zip(vectors) {
                     assignments
                         .insert(*id, CentroidAssignment::new(centroid))

@@ -26,8 +26,8 @@ impl Centers {
     pub fn new(vectors: VecVectorStore<f32>) -> Self {
         assert!(!vectors.is_empty(), "centers must not be empty");
         let quantized = if vectors.len() > 1 {
-            let coder = F32VectorCoding::TLVQ1.coder();
-            let encoded_len = coder.byte_len(vectors.elem_stride());
+            let coder = F32VectorCoding::TLVQ1.coder(vectors.elem_stride());
+            let encoded_len = coder.byte_len();
             let mut quantized = VecVectorStore::with_capacity(encoded_len, vectors.len());
             let mut buf = vec![0u8; encoded_len];
             for c in vectors.iter() {

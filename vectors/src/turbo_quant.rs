@@ -17,23 +17,35 @@ use crate::{F32VectorCoder, QueryVectorDistance, VectorSimilarity, float32, rabi
 
 pub struct MSECoder<const B: usize, C: 'static> {
     codebook: &'static C,
+    dimensions: usize,
+    dim_sqrt: f32,
 }
 
 impl<const B: usize, C: Codebook> MSECoder<B, C> {
-    pub fn new(codebook: &'static C) -> Self {
-        Self { codebook }
+    pub fn new(dimensions: usize, codebook: &'static C) -> Self {
+        Self {
+            codebook,
+            dimensions,
+            dim_sqrt: (dimensions as f32).sqrt(),
+        }
+    }
+
+    const fn encoded_byte_len(dimensions: usize) -> usize {
+        std::mem::size_of::<f32>() + (dimensions * B).div_ceil(8)
     }
 }
 
 impl<const B: usize, C: Codebook> F32VectorCoder for MSECoder<B, C> {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
+        assert_eq!(vector.len(), self.dimensions);
+        assert_eq!(out.len(), self.byte_len());
         crate::assert_finite_vector(vector);
         let norm = float32::l2_norm(vector);
         assert!(norm.is_finite(), "vector magnitude is not finite");
         out[..4].copy_from_slice(&norm.to_le_bytes());
 
         let inv_norm = if norm > 0.0 { 1.0 / norm } else { 0.0 };
-        let scale = inv_norm * (vector.len() as f32).sqrt();
+        let scale = inv_norm * self.dim_sqrt;
 
         let bits = &mut out[4..];
         bits.fill(0);
@@ -43,24 +55,28 @@ impl<const B: usize, C: Codebook> F32VectorCoder for MSECoder<B, C> {
         }
     }
 
-    fn byte_len(&self, dimensions: usize) -> usize {
-        std::mem::size_of::<f32>() + (dimensions * B).div_ceil(8)
+    fn byte_len(&self) -> usize {
+        Self::encoded_byte_len(self.dimensions)
     }
 
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]) {
+        assert_eq!(encoded.len(), self.byte_len());
+        assert_eq!(out.len(), self.dimensions);
         let norm = f32::from_le_bytes(encoded[..4].try_into().unwrap());
         let bits = &encoded[4..];
 
-        // NB: the original dimensionality is not stored, so if D * B is not a multiple of 8 the
-        // codebook scale is computed from the padded dimension count and will be slightly off.
-        let scale = norm / (self.dimensions(encoded.len()) as f32).sqrt();
+        let scale = if self.dim_sqrt > 0.0 {
+            norm / self.dim_sqrt
+        } else {
+            0.0
+        };
         for (o, i) in out.iter_mut().zip(TurboUnpacker::<B>::new(bits)) {
             *o = self.codebook.decode(i) * scale;
         }
     }
 
-    fn dimensions(&self, byte_len: usize) -> usize {
-        ((byte_len - std::mem::size_of::<f32>()) * 8).div_ceil(B)
+    fn dimensions(&self) -> usize {
+        self.dimensions
     }
 }
 
@@ -136,6 +152,10 @@ impl<const B: usize, C: Codebook> MSEQueryDistance<B, C> {
 
 impl<const B: usize, C: Codebook> QueryVectorDistance for MSEQueryDistance<B, C> {
     fn distance(&self, encoded: &[u8]) -> f64 {
+        assert_eq!(
+            encoded.len(),
+            MSECoder::<B, C>::encoded_byte_len(self.rquery.len())
+        );
         let norm = f32::from_le_bytes(encoded[..4].try_into().unwrap());
         let bits = &encoded[4..];
         // dot estimates A·⟨q̂, db̂⟩ where A = E[Q(z)·z] < 1 for MSE-optimal codebooks.
@@ -187,18 +207,28 @@ fn mse_distance(
 /// [`Query4`]: crate::rabitq::Query4
 pub struct MSE1Coder {
     k: rabitq::Kernel,
-    /// Positive (unscaled) codebook entry.
-    centroid: f32,
+    dimensions: usize,
+    /// `centroid / √D`, multiplied by the stored norm during decoding.
+    decode_scale: f32,
 }
 
 impl MSE1Coder {
     const HEADER_LEN: usize = 8;
 
-    pub fn new(codebook: &Codebook1) -> Self {
+    pub fn new(dimensions: usize, codebook: &Codebook1) -> Self {
         Self {
             k: rabitq::Kernel::default(),
-            centroid: codebook.decode(1),
+            dimensions,
+            decode_scale: if dimensions > 0 {
+                codebook.decode(1) / (dimensions as f32).sqrt()
+            } else {
+                0.0
+            },
         }
+    }
+
+    const fn encoded_byte_len(dimensions: usize) -> usize {
+        Self::HEADER_LEN + dimensions.div_ceil(8)
     }
 
     fn split(encoded: &[u8]) -> (f32, u32, &[u8]) {
@@ -214,6 +244,8 @@ impl MSE1Coder {
 
 impl F32VectorCoder for MSE1Coder {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
+        assert_eq!(vector.len(), self.dimensions);
+        assert_eq!(out.len(), self.byte_len());
         crate::assert_finite_vector(vector);
         let norm = float32::l2_norm(vector);
         assert!(norm.is_finite(), "vector magnitude is not finite");
@@ -226,18 +258,20 @@ impl F32VectorCoder for MSE1Coder {
         header[4..].copy_from_slice(&negative.to_le_bytes());
     }
 
-    fn byte_len(&self, dimensions: usize) -> usize {
-        Self::HEADER_LEN + dimensions.div_ceil(8)
+    fn byte_len(&self) -> usize {
+        Self::encoded_byte_len(self.dimensions)
     }
 
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]) {
+        assert_eq!(encoded.len(), self.byte_len());
+        assert_eq!(out.len(), self.dimensions);
         let (norm, _, bits) = Self::split(encoded);
-        let magnitude = self.centroid / (out.len() as f32).sqrt() * norm;
+        let magnitude = self.decode_scale * norm;
         self.k.decode(bits, magnitude, out);
     }
 
-    fn dimensions(&self, byte_len: usize) -> usize {
-        (byte_len - Self::HEADER_LEN) * 8
+    fn dimensions(&self) -> usize {
+        self.dimensions
     }
 }
 
@@ -271,6 +305,10 @@ impl MSE1QueryDistance {
 
 impl QueryVectorDistance for MSE1QueryDistance {
     fn distance(&self, encoded: &[u8]) -> f64 {
+        assert_eq!(
+            encoded.len(),
+            MSE1Coder::encoded_byte_len(self.query.dimensions())
+        );
         let (norm, negative, bits) = MSE1Coder::split(encoded);
         // Query4::dot() treats each doc component as ±1/√D; scale to ±c/√D.
         let dot = self.centroid * self.query.dot(negative, bits) as f32;
@@ -309,7 +347,7 @@ mod tests {
                 const DIM: usize = TEST_VECTOR.len();
 
                 fn coder() -> $coder {
-                    <$coder>::new($codebook)
+                    <$coder>::new(DIM, $codebook)
                 }
 
                 fn query_distance(similarity: VectorSimilarity) -> $query_distance {
@@ -319,7 +357,8 @@ mod tests {
                 #[test]
                 fn byte_len() {
                     let c = coder();
-                    assert_eq!(c.byte_len(DIM), $header_len + (DIM * $B).div_ceil(8));
+                    assert_eq!(c.byte_len(), $header_len + (DIM * $B).div_ceil(8));
+                    assert_eq!(c.dimensions(), DIM);
                 }
 
                 #[test]
@@ -430,7 +469,7 @@ mod tests {
                 F32VectorCoding::TurboQuantM4,
                 F32VectorCoding::TurboQuantM8,
             ] {
-                let coder = coding.coder();
+                let coder = coding.coder(DIM);
                 for (q, d) in pairs.iter() {
                     let expected = 0.25
                         * q.iter()
@@ -470,7 +509,7 @@ mod tests {
         #[test]
         fn decode_matches_scalar() {
             let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0x7a11);
-            let coder = MSE1Coder::new(&CODEBOOK1);
+            let coder = MSE1Coder::new(DIM, &CODEBOOK1);
             for _ in 0..16 {
                 let v = random_vector(&mut rng);
                 let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -480,10 +519,9 @@ mod tests {
                     .map(|&x| if x < 0.0 { -magnitude } else { magnitude })
                     .collect::<Vec<_>>();
                 let encoded = coder.encode(&v);
-                assert_eq!(encoded.len(), coder.byte_len(DIM));
-                assert_eq!(coder.dimensions(encoded.len()), DIM.next_multiple_of(8));
-                let mut decoded = vec![0.0f32; DIM];
-                coder.decode_to(&encoded, &mut decoded);
+                assert_eq!(encoded.len(), coder.byte_len());
+                assert_eq!(coder.dimensions(), DIM);
+                let decoded = coder.decode(&encoded);
                 assert_abs_diff_eq!(decoded.as_slice(), expected.as_slice(), epsilon = 1e-6);
             }
         }
@@ -493,7 +531,7 @@ mod tests {
         #[test]
         fn query_distance_matches_float() {
             let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0xd07);
-            let coder = MSE1Coder::new(&CODEBOOK1);
+            let coder = MSE1Coder::new(DIM, &CODEBOOK1);
             for _ in 0..16 {
                 let q = crate::prepare_vector(random_vector(&mut rng), None, true, None);
                 let d = crate::prepare_vector(random_vector(&mut rng), None, true, None);

@@ -64,16 +64,22 @@ pub(crate) fn assert_f16_representable(vector: &[f32]) {
     }
 }
 
-#[derive(Debug, Copy, Clone, Default)]
-pub struct VectorCoder(Kernel);
+#[derive(Debug, Copy, Clone)]
+pub struct VectorCoder {
+    dimensions: usize,
+    kernel: Kernel,
+}
 
 impl VectorCoder {
-    pub fn new() -> Self {
-        Self(Kernel::default())
+    pub fn new(dimensions: usize) -> Self {
+        Self {
+            dimensions,
+            kernel: Kernel::default(),
+        }
     }
 
     fn convert_and_encode(&self, vector: &[f32], scale: Option<f32>, out: &mut [u8]) {
-        match self.0 {
+        match self.kernel {
             Kernel::Scalar => scalar::serialize_f16(vector, scale, out),
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => unsafe { aarch64::serialize_f16(vector, scale, out) },
@@ -85,16 +91,20 @@ impl VectorCoder {
 
 impl F32VectorCoder for VectorCoder {
     fn encode_to(&self, vector: &[f32], out: &mut [u8]) {
+        assert_eq!(vector.len(), self.dimensions);
+        assert_eq!(out.len(), self.byte_len());
         assert_f16_representable(vector);
         self.convert_and_encode(vector, None, out);
     }
 
-    fn byte_len(&self, dimensions: usize) -> usize {
-        dimensions * 2
+    fn byte_len(&self) -> usize {
+        self.dimensions * std::mem::size_of::<f16>()
     }
 
     fn decode_to(&self, encoded: &[u8], out: &mut [f32]) {
-        match self.0 {
+        assert_eq!(encoded.len(), self.byte_len());
+        assert_eq!(out.len(), self.dimensions);
+        match self.kernel {
             Kernel::Scalar => scalar::deserialize_f16(encoded, out),
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => unsafe { aarch64::deserialize_f16(encoded, out) },
@@ -103,8 +113,8 @@ impl F32VectorCoder for VectorCoder {
         }
     }
 
-    fn dimensions(&self, byte_len: usize) -> usize {
-        byte_len / std::mem::size_of::<f16>()
+    fn dimensions(&self) -> usize {
+        self.dimensions
     }
 }
 
@@ -120,6 +130,8 @@ impl DotProductDistance {
     }
 
     fn dot(&self, a: &[u8], b: &[u8]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a.len() % std::mem::size_of::<f16>(), 0);
         match self.0 {
             Kernel::Scalar => scalar::dot_f16_f16(a, b),
             #[cfg(target_arch = "aarch64")]
@@ -155,6 +167,7 @@ impl<'a> DotProductQueryDistance<'a> {
     }
 
     fn dot(&self, v: &[u8]) -> f32 {
+        assert_eq!(v.len(), self.0.len() * std::mem::size_of::<f16>());
         match self.1 {
             Kernel::Scalar => scalar::dot_f32_f16(&self.0, v),
             #[cfg(target_arch = "aarch64")]
@@ -185,6 +198,8 @@ impl EuclideanDistance {
     }
 
     fn l2(&self, a: &[u8], b: &[u8]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a.len() % std::mem::size_of::<f16>(), 0);
         match self.0 {
             Kernel::Scalar => scalar::l2_f16_f16(a, b),
             #[cfg(target_arch = "aarch64")]
@@ -198,6 +213,7 @@ impl EuclideanDistance {
     ///
     /// Input vectors must be the same length or this function may panic.
     pub fn distance_f32_f16(&self, a: &[f32], b: &[f16]) -> f64 {
+        assert_eq!(a.len(), b.len());
         let b_bytes = bytemuck::cast_slice(b);
         let d = match self.0 {
             Kernel::Scalar => scalar::l2_f32_f16(a, b_bytes),
@@ -233,6 +249,7 @@ impl<'a> EuclideanQueryDistance<'a> {
     }
 
     fn l2(&self, v: &[u8]) -> f32 {
+        assert_eq!(v.len(), self.0.len() * std::mem::size_of::<f16>());
         match self.1 {
             Kernel::Scalar => scalar::l2_f32_f16(&self.0, v),
             #[cfg(target_arch = "aarch64")]

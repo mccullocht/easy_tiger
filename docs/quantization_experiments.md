@@ -232,6 +232,12 @@ grid-only plus reciprocal scaling on the same near-neighbor pairs.
 - Verify old headers remain readable, compare ADC and SDC, and test zero, constant, narrow-range
   and outlier-heavy inputs. Track the worst denominator and fallback frequency. Keep unscaled
   decoding distinct from scoring. Feed the **post-correction** uncertainty into experiment 3.
+- Consider multiplicative error combination fdot / ((1 - apterm) * (1 - bpterm))
+- Combine sweep with (1) since they are interrelated; disabling optimization or optimizing MSE
+  with lambda=1.0 increases the parallel error term and increases the magnitude of the correction.
+
+The hypothesis is that the optimal lambda will increase as the quality of the parallel correction
+improves, potentially to the point where lambda=1.0 or grid only are the best options.
 
 ### 3. Can calibrated error estimates reduce reranking on easy queries?
 

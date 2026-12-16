@@ -17,7 +17,9 @@ that must be updated when clusters split, merge, or drift.
 **First priority: TLVQ.** Can we skip iterative interval fitting without increasing the number
 of full-vector reads needed at a given recall? Run the four TLVQ experiments below before the
 broader codec comparisons. Treat error calibration and adaptive reranking as acceptance criteria
-from the first run, not as a final tuning step.
+from the first run, not as a final tuning step. For squared Euclidean distance, start with
+[the normalized data already on hand](#euclidean-test-data-and-ground-truth). Centering gives
+variable-norm inputs without changing the exact neighbors.
 
 ## TLVQ: what changes and what stays the same
 
@@ -97,6 +99,59 @@ The grid-only run gained about 1.4 percentage points with the current scorer. Th
 alone did not materially improve uncentered recall here. Neither result answers whether the
 estimator is calibrated on real residuals or how much reranking is needed.
 
+### Squared Euclidean distance: five estimators, one integer kernel
+
+For variable norms, a common inner-product attenuation $0<a<1$ is not harmless. If
+$D=\|q-v\|^2$, using $a q^Tv$ with the original norms gives
+$\hat D=aD+(1-a)(\|q\|^2+\|v\|^2)$. For a fixed query this penalizes large documents,
+whereas on the unit sphere it preserves the ranking. With $q=u$ for a unit direction $u$,
+the exact distances squared to $0.8u$ and $1.1u$ are 0.04 and 0.01. A signal coefficient of
+0.87 reverses the ranking. This is a useful regression case for grid-only TLVQ1.
+
+**Separate the encoder loss from the distance formula.** Let $x$ denote either input after
+any centering, $y_x$ its unscaled reconstruction, $N_x=\|x\|^2$, $R_x=\|y_x\|^2$,
+$B_x=\|x-y_x\|^2$ and $s=y_q^Ty_v$. For an exact query, $y_q=q$, $p_q=B_q=0$ and $g_q=1$.
+Compare these estimates **before** clamping negative values:
+
+| Estimator | Squared distance |
+|---|---|
+| Original norms, no correction | $N_q+N_v-2s$ |
+| Additive (production) | $N_q+N_v-2(1+p_q+p_v)s$ |
+| Reciprocal (signal preserving) | $N_q+N_v-2g_qg_vs$ |
+| Direct reconstructed L2 | $R_q+R_v-2s$ |
+| Reconstruction-error subtraction | $R_q+R_v-2s-B_q-B_v$ |
+
+The last row also equals $(1-2p_q)N_q+(1-2p_v)N_v-2s$. It is a candidate estimator, not a
+universally unbiased distance. With identical deterministic codes on both sides, direct L2
+returns zero for a self-match, but subtraction returns $-2B_v$. Check how often clamping turns
+distinct close candidates into ties. Do not apply the production correction to $s$ a second time.
+
+For TLVQ's affine reconstruction $y_i=l+\Delta k_i$, the only cross-vector sum is the integer
+dot product. Reuse the existing kernels and expose the affine result **before** the last
+multiplier in `correct_dot_uint`. The header already provides $N_x$, $p_x$ and the absolute
+perpendicular error $P_x$ after deserialization. Up to rounding,
+$R_x=(1-p_x)^2N_x+P_x^2$ and $B_x=p_x^2N_x+P_x^2$. No new stored field is needed. Validate
+against FP64 component-wise sums on decoded vectors, especially for near duplicates with a
+large common offset. Try FP64 final accumulation before writing dedicated SIMD L2 kernels.
+
+### When does minimizing component MSE help?
+
+For an exact query, fix $v$, write $e=v-y_v$ and $\delta=q-v$. The following are predictions
+about **squared error in squared distance**, not recall guarantees:
+
+- **Global queries.** With original norms and no correction, $\hat D-D=2q^Te$. If the query
+  second moment conditional on the document is $\sigma^2 I$, the expected squared error is
+  $4\sigma^2\|e\|^2$. Thus minimizing component MSE is optimal for that objective. For
+  zero-mean queries, direct reconstructed L2 adds $(R_v-N_v)^2$ to this expected error.
+- **Nearby queries.** Direct L2 has error $2\delta^Te+B_v$. Subtracting $B_v$ leaves
+  $2\delta^Te$, exactly zero on self-comparison. For locally isotropic displacements with
+  second moment $\tau^2 I$, the expected squared error is $4\tau^2\|e\|^2$. Test MSE fitting
+  here too. Unit-sphere displacements need not be isotropic, particularly in the radial direction.
+- **Signal preservation.** Reciprocal correction also gives zero self-distance for an exact
+  query, but its error vector has length $|g_v|P_v=\|v\|\tan\theta$ for positive alignment,
+  where $\theta$ is the reconstruction angle. It removes parallel error at the cost of scaling
+  perpendicular noise. With quantized queries, neither self-distance result is automatic.
+
 ## Priority experiments: TLVQ
 
 Use paired queries, identical IDs, fixed tie breaking and the same candidate sets. Start with
@@ -106,6 +161,42 @@ Repeat with rotation off/on and with no center, a global center and frozen local
 Record seeds, preprocessing, commit, CPU and actual bytes. Repeat randomized trials with at
 least three seeds and report paired 95% bootstrap intervals over queries. Tune on a separate
 split. Apply the same protocol to the follow-up studies.
+
+### Euclidean test data and ground truth
+
+**No new corpus is needed for the first comparison.** Exact L2 on normalized vectors has the
+same ordering as cosine, so changing only the metric flag does not test varying norms. Use the
+following progression to distinguish representation error from a change in the retrieval task.
+
+| Test | Construction | Exact squared-L2 reference |
+|---|---|---|
+| Unit control | Existing normalized documents and held-out queries, no centering | Compute once from the stored inputs |
+| Translation control | Subtract the dataset mean or another fixed anchor from both sides | Reuse the unit control |
+| Local residuals | Freeze 64 or 256 centers; score each document against the query translated by that document's center | Reuse the unit control, including across lists |
+| Controlled radii | Multiply each unit direction by an independent positive radius, e.g. $\log r\sim N(0,t^2)$ for $t=0.05,0.2,0.5$ | Recompute for every seed and scale |
+| Local geometry | Copy a real direction at several radii; add queries with radial, tangential or isotropic perturbations | Compute from the perturbed vectors; include explicit self-pairs |
+| Natural norms | Export pre-normalization embeddings or use a real Euclidean feature dataset | Recompute on the unnormalized data |
+
+Centering works because $\|(q-c)-(v-c)\|^2=\|q-v\|^2$ for **each pair**, even if the next
+pair uses a different center. Never renormalize the residuals. Keep all lists in the first
+comparison so routing cannot change the candidate set. Apply the translation after loading
+the inputs; writing residuals back to f16 can change close ties. Measure norm spread rather
+than assuming centering creates it: a near-zero mean or a tight shell may give little variation.
+
+For the radius sweep, first vary documents alone, then vary queries independently as well.
+Use the same random draws across codecs. This tests sensitivity to scale while preserving
+component directions, but it cannot reproduce correlations between norm and content. For a
+natural check, capture pooled transformer outputs **before** the final L2 normalization if
+available. Disabling an optional normalization flag may not bypass a model's own normalization
+layer. Unit vectors alone cannot recover discarded lengths. If raw outputs are unavailable,
+try [ANN-Benchmarks](https://github.com/erikbern/ann-benchmarks) `fashion-mnist-784-euclidean`
+as a non-text control. Exact L2 fidelity on raw features is distinct from semantic relevance
+for a model trained for cosine or maximum inner product.
+
+Record query and document norm p05/p50/p95 and coefficient of variation, also within the exact
+top-k. Compare signed score error, recall and rerank reads by norm ratio and true distance.
+Report zero residuals separately. For raw Gaussian controls, note that relative norm spread
+shrinks roughly as $1/\sqrt{2d}$; skipping normalization alone is a weak stress test at 1024d.
 
 ### 1. Does interval refinement pay for itself?
 
@@ -119,15 +210,21 @@ at one bit depth, keep it there rather than paying its cost on every encode and 
 - Log accepted iterations, fraction of codes changed from initialization, squared cosine,
   signed $p_x$, relative perpendicular error, encoding time and recall@10/100. Check scalar,
   NEON and AVX-512 paths where available. Keep min/max-only TLVQ8 as a control.
-- Compare finalists again under experiment 2's reciprocal correction. Record candidate depth
-  and top-k misses throughout; do not choose an encoder on raw recall alone.
+- Preserve each encoding for experiment 2. Compare raw recall first, then candidate depth
+  and top-k misses with calibrated estimates; do not choose an encoder on raw recall alone.
 
-### 2. Can we correct parallel error without refitting the codes?
+### 2. Which Euclidean estimator works best with each interval?
 
-Score the **same packed codes** with no correction, the current additive approximation and
-$g_qg_v$. Cross these scorers with grid-only, MSE and anisotropic assignments. This separates
-the effect of choosing the bins from that of restoring scale. Include aligned pairs and merged
-lists: nearly constant shrinkage on random pairs can otherwise obscure a meaningful score bias.
+Cross all eight encoder configurations (grid only plus seven refinements, including production)
+with the five estimators above. That's **40 comparisons per bit depth, eight encoding passes**.
+Score the same codes without error-based pruning first. Hold query preparation fixed within each
+comparison. Start with exact queries to check the theory, then repeat with production ADC and
+SDC. In particular, compare MSE fitting plus error subtraction against production and against
+grid-only plus reciprocal scaling on the same near-neighbor pairs.
+
+- Validate the five formulas on FP64 decoded coordinates before using header-derived terms.
+  Record signed and squared distance errors, self-distances, negative estimates before clamping,
+  ties after clamping and top-k overlap. Report random pairs and cutoff candidates separately.
 
 - Compare FP64 reference factors computed from the actual decoded vectors, FP32 reciprocals
   of the stored f16 terms, and optionally precomputed f16 factors. Measure projection error
@@ -144,6 +241,12 @@ candidates before changing traversal. A global coverage percentage is not suffic
 expensive mistake is excluding a true neighbor near rank k. Select the estimator by the reads
 needed at matched recall, especially on hard queries and in the latency tail.
 
+- **Match the estimator.** Do not reuse a perpendicular-only error model for every row. For
+  exact queries and error subtraction, $|\hat D-D|\le 2\sqrt{D B_v}$ by Cauchy–Schwarz.
+  Use true $D$ only as an offline check. For an online conservative reference, the triangle
+  inequality puts the true distance (not squared) within $\sqrt{B_q}+\sqrt{B_v}$ of the
+  reconstructed distance $\|y_q-y_v\|$ in exact arithmetic. Compare its rerank cost with
+  calibrated statistical intervals; account for header rounding before claiming a hard bound.
 - **Scale consistently.** Start with the current `ErrorBoundTerms` estimate. For reciprocal
   scoring, replace each raw perpendicular norm by $E_x=|g_x|\|e_{x,\perp}\|$. The header
   stores a ratio; deserialization already restores the absolute norm. Do not multiply twice.
@@ -420,19 +523,34 @@ when the index no longer fits in cache.
 ## Running the existing tools
 
 [Quantization commands](../et/src/quantization.rs) include `loss`, `distance-loss`, `cluster`,
-`rotate` and exhaustive `recall`. Example uncentered baseline using unit-normalized BigANN f16
-inputs and a matching exact neighbor file (u32 IDs):
+`rotate` and exhaustive `recall`. Start with separate BigANN f16 document and query files.
+Generate one L2 reference, then use it for both the original and residual representations:
 
 ```sh
-cargo run --release -p et -- quantization -v docs.f16bin recall \
-  --query-vectors queries.f16bin --neighbors exact.u32bin --recall-k 10 \
-  --format tlvq2 --similarity dot --rotation-seed 0 --k-mult 1 --z-score 1.96
+cargo build --release -p et
+et=target/release/et
+"$et" compute-neighbors --doc-vectors docs.f16bin --query-vectors queries.f16bin \
+  --similarity euclidean --neighbors exact-l2.u32bin --neighbors-len 100
+
+l2_recall() {
+  "$et" quantization -v docs.f16bin recall --query-vectors queries.f16bin \
+    --neighbors exact-l2.u32bin --recall-k 10 --format tlvq2 --similarity euclidean \
+    --rotation-seed 0 --k-mult 1 --z-score 0 "$@"
+}
+l2_recall
+for n in 1 64; do
+  "$et" quantization -v docs.f16bin cluster --centers "$n" --output "centers-$n.f16bin"
+  l2_recall --centers "centers-$n.f16bin"
+done
 
 cargo bench -p vectors --bench coding
 cargo bench -p vectors --bench distance
 ```
 
-In [exhaustive recall](../et/src/quantization/recall.rs), compare truncated recall with
+These commands measure the production TLVQ2 baseline without queue expansion. Change the
+function's `--z-score` for calibration runs. Repeat `compute-neighbors` when changing radii or
+raw input files; don't reuse cosine ground truth. In
+[exhaustive recall](../et/src/quantization/recall.rs), compare truncated recall with
 untruncated candidate coverage and the queue-depth percentiles. For fixed-depth controls use
 `--z-score 0` and vary `--k-mult`. [Distance loss](../et/src/quantization/distance_loss.rs)
 already reports aggregate coverage; add cutoff and difficulty slices for experiment 3.

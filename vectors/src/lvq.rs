@@ -300,6 +300,38 @@ impl IntervalSelectionStrategy {
     }
 }
 
+/// How the parallel error term is combined with the distance score.
+#[derive(Debug, Copy, Clone, Default)]
+enum ErrorCombinationStrategy {
+    /// Ignore the parallel error term.
+    None,
+    /// Sum the error terms before combination.
+    #[default]
+    Additive,
+    /// Multiply error terms before combination.
+    Multiplicative,
+}
+
+impl FromStr for ErrorCombinationStrategy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Self::None),
+            "add" | "prod" => Ok(Self::Additive),
+            "mult" => Ok(Self::Multiplicative),
+            _ => Err(format!("unknown error combination strategy {s}")),
+        }
+    }
+}
+
+static ERROR_COMBO: LazyLock<ErrorCombinationStrategy> =
+    LazyLock::new(|| match std::env::var("ET_LVQ_EC") {
+        Err(VarError::NotPresent) => ErrorCombinationStrategy::from_str("prod").unwrap(),
+        Ok(s) => ErrorCombinationStrategy::from_str(&s).unwrap(),
+        Err(e) => panic!("{e}"),
+    });
+
 /// Transform the unnormalized dot product of two vectors into an appropriate distance for the
 /// similarity function.
 fn distance_from_dot_unnormalized(
@@ -566,7 +598,15 @@ fn correct_dot_uint(dot: u32, dim: usize, a: &VectorDecodeTerms, b: &VectorDecod
         + (a.component_sum as f32 * a.delta * b.lower
             + b.component_sum as f32 * b.delta * a.lower
             + a.lower * b.lower * dim as f32) as f64) as f32;
-    fdot * (1.0 + a.parallel_error_term + b.parallel_error_term)
+    match *ERROR_COMBO {
+        ErrorCombinationStrategy::None => fdot,
+        ErrorCombinationStrategy::Additive => {
+            fdot * (1.0 + a.parallel_error_term + b.parallel_error_term)
+        }
+        ErrorCombinationStrategy::Multiplicative => {
+            fdot / ((1.0 - a.parallel_error_term) * (1.0 - b.parallel_error_term))
+        }
+    }
 }
 
 struct TurboPrimaryVector<'a, const B: usize> {

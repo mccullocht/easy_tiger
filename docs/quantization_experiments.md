@@ -14,6 +14,36 @@ Design for a mutable index: use fixed constants or statistics computed from the 
 vector. Allow residuals against an existing center, but avoid fitting additional parameters
 that must be updated when clusters split, merge, or drift.
 
+**TODOs:**
+
+* GridOnly seems to improve recall but we need to run distance-loss comparisons too, arguably
+  distance loss and queue depth (error bound estimation) are more important than raw recall.
+  Process over results.
+* GridOnly pulls estimate distribution down from a normal distribution, especially at low bit rates.
+  This greatly reduces re-ranking at the cost of overall accuracy. It seems that this must introduce
+  bias.
+* Consider a recall target as part of the double queue. If my target is 0.9 and I am *confident* in
+  the quality of my statistical bounds then with k=100 I could keep 90 in the upper bound queue and
+  simply ensure that there are 10 in the overflow even if none would be in bounds. This might reduce
+  the amount of reranking in the same way that simply reducing k does.
+
+**Other Open Questions:**
+
+When I switch to grid-only interval selection in TLV1 error bounds result in a much lower queue
+depth but untruncated recall drops. What is this caused by? This doesn't happen at 2+ bits.
+Recall improves but distance MSE increases and Z-score distribution gets jacked up, skewing towards
+over estimating. Shrinking lambda improves error estimate behavior. The over estimation on the
+bounds happens in at 2+ bits in distance-loss. Switching to mult combination strategy corrects
+the over estimation skew but the distribution of error bounds are no longer matches a normal
+distribution.
+
+Using centering as a technique to examine effect on Euclidean distance means we probably ought to
+use multiple centers; all tests to this point are single center.
+
+Minimizing MSE helps more for uncentered queries (zero mean), nearby (e.g. postings) and MSE
+reconstruction. This means some set of these changes ought to be validated with a real index.
+SPANN covers reconstruction, the rest could be done in Vamana too.
+
 **First priority: TLVQ.** Can we skip iterative interval fitting without increasing the number
 of full-vector reads needed at a given recall? Run the four TLVQ experiments below before the
 broader codec comparisons. Treat error calibration and adaptive reranking as acceptance criteria

@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use super::{
-    LAMBDA, MINIMUM_MSE_GRID, QuantizationStats, TurboPrimaryVector, VectorEncodeTerms, VectorStats,
+    MINIMUM_MSE_GRID, QuantizationStats, TurboPrimaryVector, VectorEncodeTerms, VectorStats,
 };
 use crate::packing::{TurboPacker, TurboUnpacker};
 
@@ -44,18 +44,24 @@ pub fn compute_vector_stats(vector: &[f32]) -> VectorStats {
     }
 }
 
-pub fn optimize_interval_scalar(vector: &[f32], stats: &VectorStats, bits: usize) -> (f32, f32) {
+pub fn optimize_interval_scalar(
+    vector: &[f32],
+    stats: &VectorStats,
+    bits: usize,
+    iters: usize,
+    lambda: f32,
+) -> (f32, f32) {
     let norm_sq = stats.l2_norm_sq;
-    let mut loss = compute_loss(vector, (stats.min, stats.max), norm_sq.into(), bits);
+    let mut loss = compute_loss(vector, (stats.min, stats.max), norm_sq.into(), bits, lambda);
 
-    let scale = (1.0 - LAMBDA) / norm_sq;
+    let scale = (1.0 - lambda) / norm_sq;
     let mut lower =
         (MINIMUM_MSE_GRID[bits - 1].0 * stats.std_dev + stats.mean).clamp(stats.min, stats.max);
     let mut upper =
         (MINIMUM_MSE_GRID[bits - 1].1 * stats.std_dev + stats.mean).clamp(stats.min, stats.max);
 
     let points_incl = ((1 << bits) - 1) as f32;
-    for _ in 0..5 {
+    for _ in 0..iters {
         let step_inv = points_incl / (upper - lower);
         // calculate the grid points for coordinate descent.
         let mut daa = 0.0;
@@ -72,9 +78,9 @@ pub fn optimize_interval_scalar(vector: &[f32], stats: &VectorStats, bits: usize
             dax += xi * (1.0 - s);
             dbx += xi * s;
         }
-        let m0 = scale * dax * dax + LAMBDA * daa;
-        let m1 = scale * dax * dbx + LAMBDA * dab;
-        let m2 = scale * dbx * dbx + LAMBDA * dbb;
+        let m0 = scale * dax * dax + lambda * daa;
+        let m1 = scale * dax * dbx + lambda * dab;
+        let m2 = scale * dbx * dbx + lambda * dbb;
         let det = m0 * m2 - m1 * m1;
         // if the determinant is zero we can't update the interval
         if det == 0.0 {
@@ -91,6 +97,7 @@ pub fn optimize_interval_scalar(vector: &[f32], stats: &VectorStats, bits: usize
             (lower_candidate, upper_candidate),
             norm_sq.into(),
             bits,
+            lambda,
         );
         if loss_candidate > loss {
             break;
@@ -102,7 +109,13 @@ pub fn optimize_interval_scalar(vector: &[f32], stats: &VectorStats, bits: usize
     (lower, upper)
 }
 
-pub fn compute_loss(vector: &[f32], interval: (f32, f32), norm_sq: f64, bits: usize) -> f64 {
+pub fn compute_loss(
+    vector: &[f32],
+    interval: (f32, f32),
+    norm_sq: f64,
+    bits: usize,
+    lambda: f32,
+) -> f64 {
     let a = interval.0;
     let b = interval.1;
     let step = (b - a) / ((1 << bits) - 1) as f32;
@@ -117,7 +130,7 @@ pub fn compute_loss(vector: &[f32], interval: (f32, f32), norm_sq: f64, bits: us
     }
     let xe = xe as f64;
     let e = e as f64;
-    (1.0 - LAMBDA as f64) * xe * xe / norm_sq + LAMBDA as f64 * e
+    (1.0 - lambda as f64) * xe * xe / norm_sq + lambda as f64 * e
 }
 
 pub fn primary_quantize_and_pack<const B: usize>(

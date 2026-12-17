@@ -17,7 +17,7 @@ use std::arch::aarch64::{
 use crate::lvq::{TurboPrimaryVector, VectorEncodeTerms, scalar};
 use crate::packing::{self, TURBO_BLOCK_SIZE};
 
-use super::{LAMBDA, MINIMUM_MSE_GRID, QuantizationStats, VectorStats};
+use super::{MINIMUM_MSE_GRID, QuantizationStats, VectorStats};
 
 pub fn compute_basic_vector_stats(vector: &[f32]) -> VectorStats {
     let (head, tail) = vector.as_chunks::<4>();
@@ -146,18 +146,24 @@ fn reduce_variance(means: float32x4_t, m2: float32x4_t, n: usize) -> f32 {
     }
 }
 
-pub fn optimize_interval_neon(vector: &[f32], stats: &VectorStats, bits: usize) -> (f32, f32) {
+pub fn optimize_interval_neon(
+    vector: &[f32],
+    stats: &VectorStats,
+    bits: usize,
+    iters: usize,
+    lambda: f32,
+) -> (f32, f32) {
     let norm_sq: f64 = stats.l2_norm_sq.into();
-    let mut loss = compute_loss(vector, (stats.min, stats.max), norm_sq, bits);
+    let mut loss = compute_loss(vector, (stats.min, stats.max), norm_sq, bits, lambda);
 
-    let scale = (1.0 - LAMBDA) / norm_sq as f32;
+    let scale = (1.0 - lambda) / norm_sq as f32;
     let mut lower =
         (MINIMUM_MSE_GRID[bits - 1].0 * stats.std_dev + stats.mean).clamp(stats.min, stats.max);
     let mut upper =
         (MINIMUM_MSE_GRID[bits - 1].1 * stats.std_dev + stats.mean).clamp(stats.min, stats.max);
 
     let points_incl = ((1 << bits) - 1) as f32;
-    for _ in 0..5 {
+    for _ in 0..iters {
         let step_inv = points_incl / (upper - lower);
         // calculate the grid points for coordinate descent.
         let tail_split = vector.len() & !3;
@@ -207,9 +213,9 @@ pub fn optimize_interval_neon(vector: &[f32], stats: &VectorStats, bits: usize) 
             dax += xi * (1.0 - s);
             dbx += xi * s;
         }
-        let m0 = scale * dax * dax + LAMBDA * daa;
-        let m1 = scale * dax * dbx + LAMBDA * dab;
-        let m2 = scale * dbx * dbx + LAMBDA * dbb;
+        let m0 = scale * dax * dax + lambda * daa;
+        let m1 = scale * dax * dbx + lambda * dab;
+        let m2 = scale * dbx * dbx + lambda * dbb;
         let det = m0 * m2 - m1 * m1;
         // if the determinant is zero we can't update the interval
         if det == 0.0 {
@@ -221,8 +227,13 @@ pub fn optimize_interval_neon(vector: &[f32], stats: &VectorStats, bits: usize) 
         if (lower - lower_candidate).abs() < 1e-8 && (upper - upper_candidate).abs() < 1e-8 {
             break;
         }
-        let loss_candidate =
-            compute_loss(vector, (lower_candidate, upper_candidate), norm_sq, bits);
+        let loss_candidate = compute_loss(
+            vector,
+            (lower_candidate, upper_candidate),
+            norm_sq,
+            bits,
+            lambda,
+        );
         if loss_candidate > loss {
             break;
         }
@@ -233,7 +244,13 @@ pub fn optimize_interval_neon(vector: &[f32], stats: &VectorStats, bits: usize) 
     (lower, upper)
 }
 
-fn compute_loss(vector: &[f32], interval: (f32, f32), norm_sq: f64, bits: usize) -> f64 {
+fn compute_loss(
+    vector: &[f32],
+    interval: (f32, f32),
+    norm_sq: f64,
+    bits: usize,
+    lambda: f32,
+) -> f64 {
     let a = interval.0;
     let b = interval.1;
     let step = (b - a) / ((1 << bits) - 1) as f32;
@@ -272,7 +289,7 @@ fn compute_loss(vector: &[f32], interval: (f32, f32), norm_sq: f64, bits: usize)
         xe += xi * diff;
         e += diff * diff;
     }
-    (1.0 - LAMBDA as f64) * xe as f64 * xe as f64 / norm_sq + LAMBDA as f64 * e as f64
+    (1.0 - lambda as f64) * xe as f64 * xe as f64 / norm_sq + lambda as f64 * e as f64
 }
 
 struct PrimaryStatsAccumulator {

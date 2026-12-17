@@ -349,9 +349,37 @@ fn distance_from_dot_unnormalized(
 }
 
 #[derive(Debug, Copy, Clone)]
+enum ErrorBoundCombinationStrategy {
+    /// Use the raw perpendicular error term.
+    Raw,
+    /// Multiply the perpendicular term by (1 - parallel)
+    ParallelScaled,
+}
+
+impl FromStr for ErrorBoundCombinationStrategy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "raw" | "prod" => Ok(Self::Raw),
+            "pscaled" => Ok(Self::ParallelScaled),
+            _ => Err(format!("unknown error bound combination strategy {s}")),
+        }
+    }
+}
+
+static ERROR_BOUND_COMBO: LazyLock<ErrorBoundCombinationStrategy> =
+    LazyLock::new(|| match std::env::var("ET_LVQ_EB") {
+        Err(VarError::NotPresent) => ErrorBoundCombinationStrategy::from_str("prod").unwrap(),
+        Ok(s) => ErrorBoundCombinationStrategy::from_str(&s).unwrap(),
+        Err(e) => panic!("{e}"),
+    });
+
+#[derive(Debug, Copy, Clone)]
 struct ErrorBoundTerms {
     l2_norm: f32,
     perpendicular_error_term: f32,
+    parallel_error_term: f32,
     mult: f32,
 }
 
@@ -364,13 +392,24 @@ impl ErrorBoundTerms {
         Self {
             l2_norm: header.l2_norm,
             perpendicular_error_term: header.perpendicular_error_term,
+            parallel_error_term: header.parallel_error_term,
             mult,
         }
     }
 
     fn error_bound<const B: usize>(&self, vector: &TurboPrimaryVector<B>) -> f32 {
-        let query_error = self.perpendicular_error_term * vector.l2_norm;
-        let doc_error = vector.perpendicular_error_term * self.l2_norm;
+        let (qet, det) = match *ERROR_BOUND_COMBO {
+            ErrorBoundCombinationStrategy::Raw => (
+                self.perpendicular_error_term,
+                vector.perpendicular_error_term,
+            ),
+            ErrorBoundCombinationStrategy::ParallelScaled => (
+                self.perpendicular_error_term / (1.0 - self.parallel_error_term),
+                vector.perpendicular_error_term / (1.0 - vector.parallel_error_term),
+            ),
+        };
+        let query_error = qet * vector.l2_norm;
+        let doc_error = det * self.l2_norm;
         let bound = (query_error.powi(2) + doc_error.powi(2)).sqrt() * self.mult;
         if bound.is_finite() {
             bound.max(0.0)
@@ -613,6 +652,7 @@ struct TurboPrimaryVector<'a, const B: usize> {
     rep: EncodedVector<'a>,
     l2_norm: f32,
     perpendicular_error_term: f32,
+    parallel_error_term: f32,
 }
 
 impl<'a, const B: usize> TurboPrimaryVector<'a, B> {
@@ -625,6 +665,7 @@ impl<'a, const B: usize> TurboPrimaryVector<'a, B> {
             },
             l2_norm: header.l2_norm,
             perpendicular_error_term: header.perpendicular_error_term,
+            parallel_error_term: header.parallel_error_term,
         })
     }
 
@@ -637,11 +678,13 @@ impl<'a, const B: usize> TurboPrimaryVector<'a, B> {
                 rep: headv,
                 l2_norm: self.l2_norm,
                 perpendicular_error_term: self.perpendicular_error_term,
+                parallel_error_term: self.parallel_error_term,
             },
             Self {
                 rep: tailv,
                 l2_norm: self.l2_norm,
                 perpendicular_error_term: self.perpendicular_error_term,
+                parallel_error_term: self.parallel_error_term,
             },
         )
     }

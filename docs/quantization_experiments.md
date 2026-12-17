@@ -16,12 +16,14 @@ that must be updated when clusters split, merge, or drift.
 
 **TODOs:**
 
-* GridOnly seems to improve recall but we need to run distance-loss comparisons too, arguably
-  distance loss and queue depth (error bound estimation) are more important than raw recall.
-  Process over results.
 * GridOnly pulls estimate distribution down from a normal distribution, especially at low bit rates.
   This greatly reduces re-ranking at the cost of overall accuracy. It seems that this must introduce
   bias.
+* Mult strategy for error combination is probably slower (float div) but seems to be more accurate
+  and fixes over/under estimate imbalances very effectively.
+* Scaling perpendicular error by 1 / (1.0 - parallel_error) corrects bias in the error bounds,
+  pulling us back into distribution.
+* This three changes have to be run together to really yield any benefit.
 * Consider a recall target as part of the double queue. If my target is 0.9 and I am *confident* in
   the quality of my statistical bounds then with k=100 I could keep 90 in the upper bound queue and
   simply ensure that there are 10 in the overflow even if none would be in bounds. This might reduce

@@ -165,6 +165,8 @@ enum IntervalSelectionStrategy {
 }
 
 impl IntervalSelectionStrategy {
+    const MINIMUM_MSE: [f32; 8] = [0.798, 1.493, 2.051, 2.514, 2.916, 3.278, 3.611, 3.922];
+
     fn stats(&self, k: Kernel, vector: &[f32]) -> VectorStats {
         if matches!(*self, Self::MinMax) {
             VectorStats::basic(k, vector)
@@ -186,10 +188,9 @@ impl IntervalSelectionStrategy {
         match *self {
             Self::MinMax => Self::round_to_f16(stats.min, stats.max, bits),
             Self::GridOnly => {
-                let lower = (stats.mean + MINIMUM_MSE_GRID[bits - 1].0 * stats.std_dev)
-                    .clamp(stats.min, stats.max);
-                let upper = (stats.mean + MINIMUM_MSE_GRID[bits - 1].1 * stats.std_dev)
-                    .clamp(stats.min, stats.max);
+                let half_width = Self::MINIMUM_MSE[bits - 1] * stats.std_dev;
+                let lower = (stats.mean - half_width).clamp(stats.min, stats.max);
+                let upper = (stats.mean + half_width).clamp(stats.min, stats.max);
                 Self::round_to_f16(lower, upper, bits)
             }
         }
@@ -442,17 +443,6 @@ impl VectorDecodeTerms {
         }
     }
 }
-
-const MINIMUM_MSE_GRID: [(f32, f32); 8] = [
-    (-0.798, 0.798),
-    (-1.493, 1.493),
-    (-2.051, 2.051),
-    (-2.514, 2.514),
-    (-2.916, 2.916),
-    (-3.278, 3.278),
-    (-3.611, 3.611),
-    (-3.922, 3.922),
-];
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 struct EncodedVector<'a> {

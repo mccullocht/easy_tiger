@@ -10,9 +10,9 @@ use std::arch::x86_64::{
     _mm512_broadcast_i32x4, _mm512_castps512_ps256, _mm512_cvtepi16_epi32, _mm512_cvtepi32_epi8,
     _mm512_cvtepu32_ps, _mm512_cvtps_epu32, _mm512_div_ps, _mm512_dpbusd_epi32,
     _mm512_dpwssd_epi32, _mm512_extractf32x8_ps, _mm512_fmadd_ps, _mm512_loadu_epi8,
-    _mm512_loadu_ps, _mm512_loadu_si512, _mm512_mask_mul_ps, _mm512_mask_storeu_epi8,
-    _mm512_mask_sub_ps, _mm512_maskz_add_epi8, _mm512_maskz_loadu_epi8, _mm512_maskz_loadu_epi64,
-    _mm512_maskz_loadu_ps, _mm512_max_ps, _mm512_min_ps, _mm512_mul_ps, _mm512_mullo_epi32,
+    _mm512_loadu_ps, _mm512_loadu_si512, _mm512_mask_storeu_epi8, _mm512_maskz_add_epi8,
+    _mm512_maskz_loadu_epi8, _mm512_maskz_loadu_epi64, _mm512_max_ps, _mm512_min_ps, _mm512_mul_ps,
+    _mm512_mullo_epi32,
     _mm512_or_si512, _mm512_popcnt_epi32, _mm512_reduce_add_epi32, _mm512_reduce_add_ps,
     _mm512_reduce_max_ps, _mm512_reduce_min_ps, _mm512_roundscale_ps, _mm512_set_epi32,
     _mm512_set_epi64, _mm512_set1_epi8, _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_si512,
@@ -24,7 +24,7 @@ use std::arch::x86_64::{
 use crate::lvq::{TurboPrimaryVector, VectorEncodeTerms};
 use crate::packing::{self, TURBO_BLOCK_SIZE};
 
-use super::{LAMBDA, MINIMUM_MSE_GRID, QuantizationStats, VectorStats};
+use super::{QuantizationStats, VectorStats};
 
 /// For an input vector `v` where all values are non-negative, round each value with ties (e.g. 0.5)
 /// rounding away from zero.
@@ -203,120 +203,6 @@ pub unsafe fn compute_vector_stats_avx512(vector: &[f32]) -> VectorStats {
         std_dev: (variance / vector.len() as f32).sqrt(),
         l2_norm_sq: dot,
     }
-}
-
-#[target_feature(enable = "avx512f")]
-pub unsafe fn optimize_interval_avx512(
-    vector: &[f32],
-    stats: &VectorStats,
-    bits: usize,
-) -> (f32, f32) {
-    let norm_sq = stats.l2_norm_sq;
-    let mut loss = unsafe { compute_loss(vector, (stats.min, stats.max), norm_sq.into(), bits) };
-
-    let scale = (1.0 - LAMBDA) / norm_sq;
-    let mut lower =
-        (MINIMUM_MSE_GRID[bits - 1].0 * stats.std_dev + stats.mean).clamp(stats.min, stats.max);
-    let mut upper =
-        (MINIMUM_MSE_GRID[bits - 1].1 * stats.std_dev + stats.mean).clamp(stats.min, stats.max);
-
-    let points_incl = ((1 << bits) - 1) as f32;
-    for _ in 0..5 {
-        let lowerv = _mm512_set1_ps(lower);
-        let upperv = _mm512_set1_ps(upper);
-        let step_inv = _mm512_set1_ps(points_incl / (upper - lower));
-        let points_incl_inv = _mm512_set1_ps(1.0 / points_incl);
-        // calculate the grid points for coordinate descent.
-        let mut daav = _mm512_set1_ps(0.0);
-        let mut dabv = _mm512_set1_ps(0.0);
-        let mut dbbv = _mm512_set1_ps(0.0);
-        let mut daxv = _mm512_set1_ps(0.0);
-        let mut dbxv = _mm512_set1_ps(0.0);
-        for c in vector.chunks(16) {
-            let mask = u16::MAX >> (16 - c.len());
-            let xv = _mm512_maskz_loadu_ps(mask, c.as_ptr());
-            let mut xq = _mm512_max_ps(xv, lowerv);
-            xq = _mm512_min_ps(xq, upperv);
-            xq = _mm512_sub_ps(xq, lowerv);
-            xq = _mm512_mul_ps(xq, step_inv);
-            xq = mm512_round_nonnegative_ties_away_zero_ps(xq);
-            let s = _mm512_mask_mul_ps(_mm512_set1_ps(0.0), mask, xq, points_incl_inv);
-            let s1 = _mm512_mask_sub_ps(_mm512_set1_ps(0.0), mask, _mm512_set1_ps(1.0), s);
-            daav = _mm512_fmadd_ps(s1, s1, daav);
-            dabv = _mm512_fmadd_ps(s1, s, dabv);
-            dbbv = _mm512_fmadd_ps(s, s, dbbv);
-            daxv = _mm512_fmadd_ps(xv, s1, daxv);
-            dbxv = _mm512_fmadd_ps(xv, s, dbxv);
-        }
-
-        let daa = _mm512_reduce_add_ps(daav);
-        let dab = _mm512_reduce_add_ps(dabv);
-        let dbb = _mm512_reduce_add_ps(dbbv);
-        let dax = _mm512_reduce_add_ps(daxv);
-        let dbx = _mm512_reduce_add_ps(dbxv);
-
-        let m0 = scale * dax * dax + LAMBDA * daa;
-        let m1 = scale * dax * dbx + LAMBDA * dab;
-        let m2 = scale * dbx * dbx + LAMBDA * dbb;
-        let det = m0 * m2 - m1 * m1;
-        // if the determinant is zero we can't update the interval
-        if det == 0.0 {
-            break;
-        }
-
-        let lower_candidate = (m2 * dax - m1 * dbx) / det;
-        let upper_candidate = (m0 * dbx - m1 * dax) / det;
-        if (lower - lower_candidate).abs() < 1e-8 && (upper - upper_candidate).abs() < 1e-8 {
-            break;
-        }
-        let loss_candidate = unsafe {
-            compute_loss(
-                vector,
-                (lower_candidate, upper_candidate),
-                norm_sq.into(),
-                bits,
-            )
-        };
-        if loss_candidate > loss {
-            break;
-        }
-        lower = lower_candidate;
-        upper = upper_candidate;
-        loss = loss_candidate;
-    }
-    (lower, upper)
-}
-
-#[target_feature(enable = "avx512f")]
-unsafe fn compute_loss(vector: &[f32], interval: (f32, f32), norm_sq: f64, bits: usize) -> f64 {
-    let a = interval.0;
-    let b = interval.1;
-    let step = (b - a) / ((1 << bits) - 1) as f32;
-    let step_inv = step.recip();
-
-    let av = _mm512_set1_ps(a);
-    let bv = _mm512_set1_ps(b);
-    let stepv = _mm512_set1_ps(step);
-    let step_invv = _mm512_set1_ps(step_inv);
-    let mut xev = _mm512_set1_ps(0.0);
-    let mut ev = _mm512_set1_ps(0.0);
-    for c in vector.chunks(16) {
-        let mask = u16::MAX >> (16 - c.len());
-        let xi = _mm512_maskz_loadu_ps(mask, c.as_ptr());
-        let mut xiq = _mm512_max_ps(xi, av);
-        xiq = _mm512_min_ps(xiq, bv);
-        xiq = _mm512_sub_ps(xiq, av);
-        xiq = _mm512_mul_ps(xiq, step_invv);
-        xiq = mm512_round_nonnegative_ties_away_zero_ps(xiq);
-        xiq = _mm512_fmadd_ps(stepv, xiq, av);
-        let diff = _mm512_mask_sub_ps(_mm512_set1_ps(0.0), mask, xi, xiq);
-        xev = _mm512_fmadd_ps(xi, diff, xev);
-        ev = _mm512_fmadd_ps(diff, diff, ev);
-    }
-
-    let xe = _mm512_reduce_add_ps(xev) as f64;
-    let e = _mm512_reduce_add_ps(ev) as f64;
-    (1.0 - LAMBDA as f64) * xe * xe / norm_sq + LAMBDA as f64 * e
 }
 
 #[target_feature(enable = "avx512f")]

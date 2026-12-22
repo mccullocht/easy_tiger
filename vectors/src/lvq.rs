@@ -240,7 +240,6 @@ fn distance_from_dot_unnormalized(
 struct ErrorBoundTerms {
     l2_norm: f32,
     perpendicular_error_term: f32,
-    parallel_error_term: f32,
     mult: f32,
 }
 
@@ -252,17 +251,15 @@ impl ErrorBoundTerms {
         } / ((dim.max(2) - 1) as f32).sqrt();
         Self {
             l2_norm: header.l2_norm,
-            perpendicular_error_term: header.perpendicular_error_term,
-            parallel_error_term: header.parallel_error_term,
+            perpendicular_error_term: header.perpendicular_error_term
+                / (1.0 - header.parallel_error_term),
             mult,
         }
     }
 
     fn error_bound<const B: usize>(&self, vector: &TurboPrimaryVector<B>) -> f32 {
-        let qet = self.perpendicular_error_term / (1.0 - self.parallel_error_term);
-        let det = vector.perpendicular_error_term / (1.0 - vector.parallel_error_term);
-        let query_error = qet * vector.l2_norm;
-        let doc_error = det * self.l2_norm;
+        let query_error = self.perpendicular_error_term * vector.l2_norm;
+        let doc_error = vector.perpendicular_error_term * self.l2_norm;
         let bound = (query_error.powi(2) + doc_error.powi(2)).sqrt() * self.mult;
         if bound.is_finite() {
             bound.max(0.0)
@@ -424,7 +421,7 @@ struct VectorDecodeTerms {
     lower: f32,
     delta: f32,
     component_sum: u32,
-    parallel_error_term: f32,
+    parallel_error_scale: f32,
 }
 
 impl VectorDecodeTerms {
@@ -441,7 +438,7 @@ impl VectorDecodeTerms {
             lower: header.lower,
             delta,
             component_sum: header.component_sum,
-            parallel_error_term: header.parallel_error_term,
+            parallel_error_scale: (1.0 - header.parallel_error_term).recip(),
         }
     }
 }
@@ -488,27 +485,26 @@ fn correct_dot_uint(dot: u32, dim: usize, a: &VectorDecodeTerms, b: &VectorDecod
         + (a.component_sum as f32 * a.delta * b.lower
             + b.component_sum as f32 * b.delta * a.lower
             + a.lower * b.lower * dim as f32) as f64) as f32;
-    fdot / ((1.0 - a.parallel_error_term) * (1.0 - b.parallel_error_term))
+    fdot * (a.parallel_error_scale * b.parallel_error_scale)
 }
 
 struct TurboPrimaryVector<'a, const B: usize> {
     rep: EncodedVector<'a>,
     l2_norm: f32,
     perpendicular_error_term: f32,
-    parallel_error_term: f32,
 }
 
 impl<'a, const B: usize> TurboPrimaryVector<'a, B> {
     fn new(data: &'a [u8]) -> Option<Self> {
         let (header, vector_bytes) = PrimaryVectorHeader::deserialize(data)?;
+        let terms = VectorDecodeTerms::from_primary::<B>(header);
         Some(Self {
             rep: EncodedVector {
-                terms: VectorDecodeTerms::from_primary::<B>(header),
+                terms,
                 data: vector_bytes,
             },
             l2_norm: header.l2_norm,
-            perpendicular_error_term: header.perpendicular_error_term,
-            parallel_error_term: header.parallel_error_term,
+            perpendicular_error_term: header.perpendicular_error_term * terms.parallel_error_scale,
         })
     }
 
@@ -521,13 +517,11 @@ impl<'a, const B: usize> TurboPrimaryVector<'a, B> {
                 rep: headv,
                 l2_norm: self.l2_norm,
                 perpendicular_error_term: self.perpendicular_error_term,
-                parallel_error_term: self.parallel_error_term,
             },
             Self {
                 rep: tailv,
                 l2_norm: self.l2_norm,
                 perpendicular_error_term: self.perpendicular_error_term,
-                parallel_error_term: self.parallel_error_term,
             },
         )
     }

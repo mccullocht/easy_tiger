@@ -1,9 +1,9 @@
 //! Locally adaptive Vector Quantization (LVQ): https://arxiv.org/pdf/2304.04759
 //!
-//! This has been modified in the same way as Optimized Scalar Quantization in Lucene where the
-//! lower and upper bounds are selected by a grid search over the vector taking into account
-//! anisotropic loss instead of simply taking min/max values. This grid search is more important
-//! at lower bit rates; at 8 bits the search is skipped and the min/max interval is used.
+//! Unlike LVQ the min and max values are not used to choose the quantization interval in all cases;
+//! we borrow the use of mean + stddev + Lloyd-max grid the same as Optimized Scalar Quantization in
+//! Lucene. Unlike Lucene we skip coordinate descent for anisotropic optimization and use min/max
+//! for 8 bit quantization where it has little impact.
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
@@ -287,8 +287,6 @@ struct PrimaryVectorHeader {
     perpendicular_error_term: f32,
     /// Parallel error -- the projection of the vector onto the quantized residual divided by the
     /// squared l2 norm.
-    ///
-    /// Interval optimization minimizes this term so it is typically small.
     parallel_error_term: f32,
     /// Lower interval bound used for quantization, no smaller than the minimum component value.
     /// This is used to correct the uint dot product to an f32 dot product.

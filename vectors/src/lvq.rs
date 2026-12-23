@@ -1,9 +1,9 @@
 //! Locally adaptive Vector Quantization (LVQ): https://arxiv.org/pdf/2304.04759
 //!
-//! This has been modified in the same way as Optimized Scalar Quantization in Lucene where the
-//! lower and upper bounds are selected by a grid search over the vector taking into account
-//! anisotropic loss instead of simply taking min/max values. This grid search is more important
-//! at lower bit rates; at 8 bits the search is skipped and the min/max interval is used.
+//! Unlike LVQ the min and max values are not used to choose the quantization interval in all cases;
+//! we borrow the use of mean + stddev + Lloyd-max grid the same as Optimized Scalar Quantization in
+//! Lucene. Unlike Lucene we skip coordinate descent for anisotropic optimization and use min/max
+//! for 8 bit quantization where it has little impact.
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
@@ -148,52 +148,77 @@ impl VectorStats {
     }
 }
 
-fn optimize_interval(k: Kernel, vector: &[f32], stats: &VectorStats, bits: usize) -> (f32, f32) {
-    // The optimization routine divides by the input range in several places and its `clamp(min, max)`
-    // calls panic when `min > max`, so only enter it with a strictly positive, finite range. A
-    // zero-range interval collapses to a point; every component then quantizes to the same code and
-    // `VectorEncodeTerms`/`VectorDecodeTerms` guard the resulting zero delta.
-    if stats.min >= stats.max {
-        let bound = f16::from_f32(stats.min).to_f32();
-        return (bound, bound);
+/// Strategies for choosing the quantization interval.
+///
+/// LVQ sets a lower and upper value for the vector and maps component values to a fixed number of
+/// discrete values based on bit count and these bounds.
+#[derive(Debug, Copy, Clone)]
+enum IntervalSelectionStrategy {
+    /// Select minimum and maximum value from the vector. This can be computed using just basic
+    /// stats about the vector.
+    MinMax,
+    /// Selects interval from the MSE grid for bits adjusted by the mean and stddev of components.
+    ///
+    /// This requires computing more detailed vector stats than MinMax strategy but is still quite
+    /// cheap.
+    GridOnly,
+}
+
+impl IntervalSelectionStrategy {
+    const MINIMUM_MSE: [f32; 8] = [0.798, 1.493, 2.051, 2.514, 2.916, 3.278, 3.611, 3.922];
+
+    fn stats(&self, k: Kernel, vector: &[f32]) -> VectorStats {
+        if matches!(*self, Self::MinMax) {
+            VectorStats::basic(k, vector)
+        } else {
+            VectorStats::new(k, vector)
+        }
     }
-    if bits >= 8 {
-        // At 8 bits the optimized interval barely improves on min/max but is expensive to compute,
-        // and interval optimization makes encoding unstable across round trips. Round the bounds to
-        // f16 and settle to a fixed point so the decoded min/max always round back to the same f16
-        // bounds (needed on narrow-range vectors where `delta < ULP_f16`).
+
+    fn select_interval(&self, stats: &VectorStats, bits: usize) -> (f32, f32) {
+        // The interval selection logic divides by the input range and calls `clamp(min, max)`,
+        // which panics when `min > max`, so only enter it with a strictly positive, finite range. A
+        // zero-range interval collapses to a point; every component then quantizes to the same code
+        // and `VectorEncodeTerms`/`VectorDecodeTerms` guard the resulting zero delta.
+        if stats.min >= stats.max {
+            let bound = f16::from_f32(stats.min).to_f32();
+            return (bound, bound);
+        }
+
+        match *self {
+            Self::MinMax => Self::round_to_f16(stats.min, stats.max, bits),
+            Self::GridOnly => {
+                let half_width = Self::MINIMUM_MSE[bits - 1] * stats.std_dev;
+                let lower = (stats.mean - half_width).clamp(stats.min, stats.max);
+                let upper = (stats.mean + half_width).clamp(stats.min, stats.max);
+                Self::round_to_f16(lower, upper, bits)
+            }
+        }
+    }
+
+    fn round_to_f16(lower: f32, upper: f32, bits: usize) -> (f32, f32) {
         let levels = ((1 << bits) - 1) as f32;
-        let mut lower = f16::from_f32(stats.min).to_f32();
-        let mut upper = f16::from_f32(stats.max).to_f32();
-        while upper > lower {
-            let range = upper - lower;
+        let mut l = f16::from_f32(lower).to_f32();
+        let mut u = f16::from_f32(upper).to_f32();
+        while u > l {
+            let range = u - l;
             let delta_inv = levels / range;
-            let q_min = ((stats.min.clamp(lower, upper) - lower) * delta_inv).round();
-            let q_max = ((stats.max.clamp(lower, upper) - lower) * delta_inv).round();
+            let q_min = ((lower.clamp(l, u) - l) * delta_inv).round();
+            let q_max = ((upper.clamp(l, u) - l) * delta_inv).round();
             if q_min == 0.0 && q_max == levels {
                 break;
             }
             let delta = range / levels;
-            let next_lower = f16::from_f32(q_min.mul_add(delta, lower)).to_f32();
-            let next_upper = f16::from_f32(q_max.mul_add(delta, lower)).to_f32();
-            if next_lower == lower && next_upper == upper {
+            let next_lower = f16::from_f32(q_min.mul_add(delta, l)).to_f32();
+            let next_upper = f16::from_f32(q_max.mul_add(delta, l)).to_f32();
+            if next_lower == l && next_upper == u {
                 break;
             }
-            lower = next_lower;
-            upper = next_upper;
+            l = next_lower;
+            u = next_upper;
         }
-        return (lower, upper);
+        (l, u)
     }
-    let (lower, upper) = match k {
-        Kernel::Scalar => scalar::optimize_interval_scalar(vector, stats, bits),
-        #[cfg(target_arch = "aarch64")]
-        Kernel::Neon => aarch64::optimize_interval_neon(vector, stats, bits),
-        #[cfg(target_arch = "x86_64")]
-        Kernel::Avx512 => unsafe { x86_64::optimize_interval_avx512(vector, stats, bits) },
-    };
-    // The interval bounds are stored as f16, so round them here to keep the values used to
-    // quantize the vector consistent with the values a caller sees when decoding it.
-    (f16::from_f32(lower).to_f32(), f16::from_f32(upper).to_f32())
 }
 
 /// Transform the unnormalized dot product of two vectors into an appropriate distance for the
@@ -227,7 +252,8 @@ impl ErrorBoundTerms {
         } / ((dim.max(2) - 1) as f32).sqrt();
         Self {
             l2_norm: header.l2_norm,
-            perpendicular_error_term: header.perpendicular_error_term,
+            perpendicular_error_term: header.perpendicular_error_term
+                * header.parallel_error_scale(),
             mult,
         }
     }
@@ -261,8 +287,6 @@ struct PrimaryVectorHeader {
     perpendicular_error_term: f32,
     /// Parallel error -- the projection of the vector onto the quantized residual divided by the
     /// squared l2 norm.
-    ///
-    /// Interval optimization minimizes this term so it is typically small.
     parallel_error_term: f32,
     /// Lower interval bound used for quantization, no smaller than the minimum component value.
     /// This is used to correct the uint dot product to an f32 dot product.
@@ -351,6 +375,16 @@ impl PrimaryVectorHeader {
             vector_bytes,
         ))
     }
+
+    #[inline]
+    fn parallel_error_scale(&self) -> f32 {
+        let denom = 1.0 - self.parallel_error_term;
+        if denom > 0.0 && denom.is_finite() {
+            denom.recip()
+        } else {
+            1.0
+        }
+    }
 }
 
 #[derive(Default, Debug, Copy, Clone, PartialEq)]
@@ -396,7 +430,7 @@ struct VectorDecodeTerms {
     lower: f32,
     delta: f32,
     component_sum: u32,
-    parallel_error_term: f32,
+    parallel_error_scale: f32,
 }
 
 impl VectorDecodeTerms {
@@ -413,23 +447,10 @@ impl VectorDecodeTerms {
             lower: header.lower,
             delta,
             component_sum: header.component_sum,
-            parallel_error_term: header.parallel_error_term,
+            parallel_error_scale: header.parallel_error_scale(),
         }
     }
 }
-
-const MINIMUM_MSE_GRID: [(f32, f32); 8] = [
-    (-0.798, 0.798),
-    (-1.493, 1.493),
-    (-2.051, 2.051),
-    (-2.514, 2.514),
-    (-2.916, 2.916),
-    (-3.278, 3.278),
-    (-3.611, 3.611),
-    (-3.922, 3.922),
-];
-
-const LAMBDA: f32 = 0.1;
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 struct EncodedVector<'a> {
@@ -462,7 +483,7 @@ fn correct_dot_uint(dot: u32, dim: usize, a: &VectorDecodeTerms, b: &VectorDecod
         + (a.component_sum as f32 * a.delta * b.lower
             + b.component_sum as f32 * b.delta * a.lower
             + a.lower * b.lower * dim as f32) as f64) as f32;
-    fdot * (1.0 + a.parallel_error_term + b.parallel_error_term)
+    fdot * (a.parallel_error_scale * b.parallel_error_scale)
 }
 
 struct TurboPrimaryVector<'a, const B: usize> {
@@ -474,13 +495,14 @@ struct TurboPrimaryVector<'a, const B: usize> {
 impl<'a, const B: usize> TurboPrimaryVector<'a, B> {
     fn new(data: &'a [u8]) -> Option<Self> {
         let (header, vector_bytes) = PrimaryVectorHeader::deserialize(data)?;
+        let terms = VectorDecodeTerms::from_primary::<B>(header);
         Some(Self {
             rep: EncodedVector {
-                terms: VectorDecodeTerms::from_primary::<B>(header),
+                terms,
                 data: vector_bytes,
             },
             l2_norm: header.l2_norm,
-            perpendicular_error_term: header.perpendicular_error_term,
+            perpendicular_error_term: header.perpendicular_error_term * terms.parallel_error_scale,
         })
     }
 
@@ -543,11 +565,12 @@ impl<const B: usize> TurboPrimaryCoder<B> {
 
     fn encode_parts_to(k: Kernel, vector: &[f32], out: &mut [u8]) -> PrimaryVectorHeader {
         crate::assert_finite_vector(vector);
-        let stats = if B >= 8 {
-            VectorStats::basic(k, vector)
+        let strat = if B == 8 {
+            IntervalSelectionStrategy::MinMax
         } else {
-            VectorStats::new(k, vector)
+            IntervalSelectionStrategy::GridOnly
         };
+        let stats = strat.stats(k, vector);
         // The quantization interval is stored as f16 so the component range must fit in f16.
         assert!(
             f16::from_f32(stats.min).is_finite() && f16::from_f32(stats.max).is_finite(),
@@ -556,7 +579,7 @@ impl<const B: usize> TurboPrimaryCoder<B> {
             stats.max
         );
         let mut header = PrimaryVectorHeader::new(stats);
-        (header.lower, header.upper) = optimize_interval(k, vector, &stats, B);
+        (header.lower, header.upper) = strat.select_interval(&stats, B);
 
         let terms = VectorEncodeTerms::from_primary::<B>(&header);
         let quant_stats = match k {

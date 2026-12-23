@@ -1043,6 +1043,20 @@ mod test {
         results
     }
 
+    fn assert_neighbors_approx_eq(actual: &[Neighbor], expected: &[Neighbor], epsilon: f64) {
+        assert_eq!(actual.len(), expected.len(), "neighbor count mismatch");
+        for (a, e) in actual.iter().zip(expected) {
+            assert_eq!(a.vertex, e.vertex, "vertex mismatch");
+            assert!(
+                (a.distance - e.distance).abs() <= epsilon,
+                "distance mismatch for vertex {}: left={}, right={}, epsilon={epsilon}",
+                a.vertex,
+                a.distance,
+                e.distance
+            );
+        }
+    }
+
     #[test]
     fn basic_no_rerank() {
         let index = build_test_graph(4);
@@ -1051,18 +1065,17 @@ mod test {
             num_rerank: 0,
             patience: None,
         });
-        assert_eq!(
-            normalize_scores(
-                searcher
-                    .search(&[-0.1, -0.1, -0.1, -0.1], &index.reader())
-                    .unwrap()
-            ),
-            vec![
+        assert_neighbors_approx_eq(
+            &searcher
+                .search(&[-0.1, -0.1, -0.1, -0.1], &index.reader())
+                .unwrap(),
+            &[
                 Neighbor::new(1, 0.06813),
                 Neighbor::new(4, 0.06813),
                 Neighbor::new(16, 0.06813),
                 Neighbor::new(64, 0.06813),
-            ]
+            ],
+            2e-5,
         );
     }
 
@@ -1099,18 +1112,17 @@ mod test {
             num_rerank: 4,
             patience: None,
         });
-        assert_eq!(
-            normalize_scores(
-                searcher
-                    .search(&[-0.1, -0.1, -0.1, -0.1], &index.reader())
-                    .unwrap()
-            ),
-            vec![
+        assert_neighbors_approx_eq(
+            &searcher
+                .search(&[-0.1, -0.1, -0.1, -0.1], &index.reader())
+                .unwrap(),
+            &[
                 Neighbor::new(1, 0.06813),
                 Neighbor::new(4, 0.06813),
                 Neighbor::new(16, 0.06813),
                 Neighbor::new(64, 0.06813),
-            ]
+            ],
+            2e-5,
         );
     }
 

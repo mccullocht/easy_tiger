@@ -253,7 +253,7 @@ impl ErrorBoundTerms {
         Self {
             l2_norm: header.l2_norm,
             perpendicular_error_term: header.perpendicular_error_term
-                / (1.0 - header.parallel_error_term),
+                * header.parallel_error_scale(),
             mult,
         }
     }
@@ -375,6 +375,16 @@ impl PrimaryVectorHeader {
             vector_bytes,
         ))
     }
+
+    #[inline]
+    fn parallel_error_scale(&self) -> f32 {
+        let denom = 1.0 - self.parallel_error_term;
+        if denom > 0.0 && denom.is_finite() {
+            denom.recip()
+        } else {
+            1.0
+        }
+    }
 }
 
 #[derive(Default, Debug, Copy, Clone, PartialEq)]
@@ -437,7 +447,7 @@ impl VectorDecodeTerms {
             lower: header.lower,
             delta,
             component_sum: header.component_sum,
-            parallel_error_scale: (1.0 - header.parallel_error_term).recip(),
+            parallel_error_scale: header.parallel_error_scale(),
         }
     }
 }
